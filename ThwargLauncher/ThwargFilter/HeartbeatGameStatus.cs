@@ -12,6 +12,7 @@ namespace ThwargFilter
         public string AccountName;
         public string CharacterName;
         public int UptimeSeconds;
+        public long ProcessStartUtcTicks;
         public int ProcessId;
         public string TeamList; // separated by commas and no spaces
         public string ThwargFilterVersion;

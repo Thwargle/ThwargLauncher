@@ -57,4 +57,8 @@
 /ThwargLauncher/SubProjects/Intelli.WPF.Controls/bin
 /ThwargLauncher/SubProjects/Intelli.WPF.Controls/obj
 /ThwargLauncher/.vs
+/ThwargLauncher/artifacts/
+# Private update signing keys
+*.pfx
+*.p12
 /ThwargLauncher/Mag-Software/Mag-Filter/.vs

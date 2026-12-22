@@ -10,6 +10,7 @@
         </Grid.RowDefinitions>
         <ScrollViewer>
             <ItemsControl>
+                <CheckBox x:Name="chkUpdates" Content="Check for updates every two days" Margin="10,8" />
                 <TextBlock HorizontalAlignment="Stretch" TextWrapping="Wrap" VerticalAlignment="Top" Height="179" Margin="10,10,0,0"><Span Foreground="Black" Language="en-us"><Run Text="Using this method of multi-clienting only requires a single install of AC"/></Span><LineBreak/><LineBreak/><Run Text="Locate your Documents\Asheron's Call\UserPreferences.ini and open with a text editor."/><LineBreak/><Run/><LineBreak/><Run Text="A button is included below that will attempt to open the file at it's default location."/><LineBreak/><Run/><LineBreak/><Span Foreground="Black" Language="en-us"><Run Text="Find [Net] and change ComputeUniquePort to True and save"/></Span></TextBlock>
                 <Button x:Name="btnDefaultPreferences" Content="Open Preferences Default Location" HorizontalAlignment="Stretch" VerticalAlignment="Top" Click="btnDefaultPreferences_Click"/>
                 <Image HorizontalAlignment="Left" Height="148" VerticalAlignment="Top" Width="261" Source="../Images/UserPreferences.png"/>

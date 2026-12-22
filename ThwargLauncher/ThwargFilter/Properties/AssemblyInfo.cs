@@ -21,15 +21,6 @@ using System.Runtime.InteropServices;
 // The following GUID is for the ID of the typelib if this project is exposed to COM
 [assembly: Guid("5C60E9C9-6F53-40EB-B2BE-5E67D76414B9")]
 
-// Version information for an assembly consists of the following four values:
-//
-//      Major Version
-//      Minor Version 
-//      Build Number
-//      Revision
-//
-// You can specify all the values or you can default the Build and Revision Numbers 
-// by using the '*' as shown below:
-// [assembly: AssemblyVersion("1.0.*")]
-[assembly: AssemblyVersion("7.4.0.0")]
-[assembly: AssemblyFileVersion("7.4.0.0")]
+// Assembly and file versions come from ReleaseVersion.cs.
+
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("ThwargRegressionTests")]

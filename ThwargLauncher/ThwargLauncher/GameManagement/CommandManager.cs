@@ -36,7 +36,7 @@ namespace ThwargLauncher
             // TODO - ApplicationCoordinator should set up something to call this
             _gameMonitor.GameCommandEvent -= HandleGameCommandEvent;
         }
-        void HandleGameCommandEvent(GameSession inboundGameSession, string command)
+        internal void HandleGameCommandEvent(GameSession inboundGameSession, string command)
         {
             Logger.WriteInfo(string.Format(
                 "Command received from {0}: {1}",
@@ -57,6 +57,10 @@ namespace ThwargLauncher
             else if (eqstr(command, "killallclients"))
             {
                 HandleKillAllClientsCommand(commandString);
+            }
+            else if (IsCommandPrefix(command, "addlogincmdglobal ", ref commandString))
+            {
+                HandleAddLoginCmdCommand(inboundGameSession, commandString, global: true);
             }
             else if (IsCommandPrefix(command, "addlogincmd ", ref commandString))
             {
@@ -114,6 +118,11 @@ namespace ThwargLauncher
         }
         private List<string> ParseTeamList(string teamtok)
         {
+            if (string.IsNullOrWhiteSpace(teamtok))
+            {
+                Logger.WriteError("Expected a team name and broadcast message.");
+                return new List<string>();
+            }
             List<string> teamNames = teamtok.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries).ToList();
             return teamNames;
         }
@@ -158,14 +167,23 @@ namespace ThwargLauncher
             _gameMonitor.UnlockWindowPosition(inboundGameSession);
         }
         private string CmdQueueToString(Queue<string> cmds) { return string.Join("\r\n", cmds); }
-        private void HandleAddLoginCmdCommand(GameSession session, string commandString)
+        private void HandleAddLoginCmdCommand(GameSession session, string commandString, bool global = false)
         {
-            Logger.WriteError("TODO: Implement HandleAddLoginCmdCommand");
-            var cmds = ThwargFilter.LoginCommandsStorage.GetLoginCommands(session.AccountName, session.ServerName, session.CharacterName);
+            if (string.IsNullOrWhiteSpace(commandString)) return;
+            if (!global && string.IsNullOrEmpty(session.CharacterName))
+            {
+                Logger.WriteError("Cannot save a character command before login.");
+                return;
+            }
+            var cmds = global ? ThwargFilter.LoginCommandsStorage.GetGlobalLoginCommands()
+                : ThwargFilter.LoginCommandsStorage.GetLoginCommands(session.AccountName, session.ServerName, session.CharacterName);
             cmds.Commands.Enqueue(commandString);
-            string newCmdListString = CmdQueueToString(cmds.Commands);
-            int waitTimeMs = cmds.WaitMillisencds;
-            ThwargFilter.LoginCommandsStorage.SetLoginCommands(session.AccountName, session.ServerName, session.CharacterName, newCmdListString, waitTimeMs);
+            string text = CmdQueueToString(cmds.Commands);
+            int wait = cmds.GetInternalWaitValue();
+            if (global)
+                ThwargFilter.LoginCommandsStorage.SetGlobalLoginCommands(text, wait);
+            else
+                ThwargFilter.LoginCommandsStorage.SetLoginCommands(session.AccountName, session.ServerName, session.CharacterName, text, wait);
         }
         private void HandleCreateTeamCommand(GameSession inboundGameSession, string commandString)
         {
@@ -218,7 +236,12 @@ namespace ThwargLauncher
         private void SendGameCommand(GameSession gameSession, string cmdtext)
         {
             var filterCmd = new ThwargFilter.Channels.Command(DateTime.UtcNow, cmdtext);
-            gameSession.GameChannel.EnqueueOutbound(filterCmd);
+            if (gameSession.GameChannel?.TryEnqueueOutbound(filterCmd) == false)
+            {
+                string warning = gameSession.Description + " " + ThwargFilter.Channels.Channel.UnsupportedCommand;
+                Logger.WriteError(warning);
+                System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(() => MainWindow.ShowErrorMessage(warning)));
+            }
         }
         public IList<string> ParseTokens(string text)
         {
@@ -237,6 +260,11 @@ namespace ThwargLauncher
                     // jump to before quote
                     oldPos += 1;
                     pos = text.IndexOf('"', oldPos);
+                    if (pos < oldPos)
+                    {
+                        Logger.WriteError("Missing closing quote in team command.");
+                        return new List<string>();
+                    }
                     items.Add(text.Substring(oldPos, pos - oldPos));
                 }
                 else if (text[oldPos] == '\'')
@@ -244,6 +272,11 @@ namespace ThwargLauncher
                     // jump to before quote
                     oldPos += 1;
                     pos = text.IndexOf('\'', oldPos);
+                    if (pos < oldPos)
+                    {
+                        Logger.WriteError("Missing closing quote in team command.");
+                        return new List<string>();
+                    }
                     items.Add(text.Substring(oldPos, pos - oldPos));
                 }
                 else if (text[oldPos] == ' ')
@@ -258,7 +291,6 @@ namespace ThwargLauncher
                         items.Add(text.Substring(oldPos));
                         break;//no more items
                     }
-
                     items.Add(text.Substring(oldPos, pos - oldPos));
                 }
             }

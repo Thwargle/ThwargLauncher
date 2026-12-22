@@ -17,7 +17,7 @@ namespace ThwargLauncher
     /// </summary>
     class GameMonitor
     {
-        private static object _locker = new object();
+        private readonly object _workLock = new object();
 
         private System.Timers.Timer _timer = new System.Timers.Timer();
         private readonly GameSessionMap _map;
@@ -25,22 +25,19 @@ namespace ThwargLauncher
         private TimeSpan _liveInterval; // must be written this recently to be alive
         private TimeSpan _warningInterval; // must be written this recently to be alive
         private DateTime _lastCleanupUtc = DateTime.MinValue;
-        private TimeSpan _cleanupInterval = new TimeSpan(0, 5, 0); // 5 minutes
+        private TimeSpan _cleanupInterval = TimeSpan.FromSeconds(15);
         private const int TIMER_SECONDS = 3;
         private const int CHARACTERFILE_CHECK_SECONDS = 30;
         private const int GAMECLIENTLOCATIONS_CHECK_SECONDS = 10;
-        private DateTime _lastReadProcesFilesUtc = DateTime.MinValue;
-        private TimeSpan _rereadProcessFilesInterval = new TimeSpan(0, 1, 0); // 1 minute
         private DateTime _lastReadServerStatsUtc = DateTime.MinValue;
         private TimeSpan _rereadServerStatsInterval = new TimeSpan(0, 10, 0); // 10 minutes
         private DateTime _lastUpdateUi = DateTime.MinValue;
-        private bool _rereadRequested = false; // cross-thread access
-        private bool _isWorking = false; // reentrancy guard
-        private DateTime _lastWork;
+        private int _rereadRequested;
+        private int _pending;
+        private bool _stopped;
         public event Action CharacterFileChanged;
         private DateTime _lastCheckedCharacterFileUtc = DateTime.MinValue;
         private DateTime _characterFileTimeUtc = DateTime.MinValue;
-        private DateTime _lastOnlineTimeUtc = DateTime.MinValue;
         private DateTime _lastCheckedGameClientLocationsUtc = DateTime.MinValue;
 
         public enum GameChangeType { StartGame, EndGame, ChangeGame, ChangeStatus, ChangeTeam, ChangeNone };
@@ -65,12 +62,59 @@ namespace ThwargLauncher
 
             _map = map;
             _configurator = configurator;
-        }
-        public void Start() // main thread
-        {
             _liveInterval = TimeSpan.FromSeconds(ConfigSettings.GetConfigInt("HeartbeatFailedTimeoutSeconds", 60));
             _warningInterval = TimeSpan.FromSeconds(ConfigSettings.GetConfigInt("HeartbeatWarningTimeoutSeconds", 15));
 
+        }
+
+        // Capture UI-owned settings before the monitor runs on worker threads.
+        private volatile Dictionary<string, string> _accountPaths = new Dictionary<string, string>();
+        private volatile Dictionary<string, string> _serverPaths = new Dictionary<string, string>();
+
+        internal void SetClientPaths(IEnumerable<UserAccount> accounts, IEnumerable<ServerModel> servers)
+        {
+            var byAccount = new Dictionary<string, string>(StringComparer.Ordinal);
+            var byServer = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var account in accounts)
+                if (!string.IsNullOrWhiteSpace(account.CustomLaunchPath)) byAccount[account.Name] = account.CustomLaunchPath;
+            foreach (var server in servers)
+                if (!string.IsNullOrWhiteSpace(server.CustomLaunchPath)) byServer[server.ServerName] = server.CustomLaunchPath;
+            _accountPaths = byAccount;
+            _serverPaths = byServer;
+        }
+
+        private bool IsClientExecutable(string executable, ThwargFilter.HeartbeatGameStatus status)
+        {
+            if (string.Equals(Path.GetFileName(executable), "acclient.exe", StringComparison.OrdinalIgnoreCase))
+                return true;
+            string server, account;
+            _serverPaths.TryGetValue(status.ServerName, out server);
+            _accountPaths.TryGetValue(status.AccountName, out account);
+            string effective = LaunchItem.ResolvePath(server, account, Properties.Settings.Default.ACLocation);
+            return !string.IsNullOrWhiteSpace(effective) &&
+                string.Equals(Path.GetFullPath(effective), executable, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // The initial queue must see running clients even before the first timer tick.
+        internal void DiscoverClients()
+        {
+            lock (_workLock)
+            {
+                if (_stopped) return;
+                CheckExitedClients();
+                var folder = new DirectoryInfo(ThwargFilter.FileLocations.GetRunningFolder());
+                foreach (var file in folder.EnumerateFiles("game_*.txt"))
+                {
+                    int pid = ThwargFilter.FileLocations.GetProcessIdFromGameHeartbeatFilepath(file.Name);
+                    if (pid > 0 && _map.GetGameSessionByProcessId(pid) == null &&
+                        DateTime.UtcNow - file.LastWriteTimeUtc <= _liveInterval)
+                        TryToAddGameFromHeartbeatFile(file, pid, beforeLaunch: true);
+                }
+            }
+        }
+
+        public void Start() // main thread
+        {
             int intervalMilliseconds = 1000 * TIMER_SECONDS;
             _timer.Interval = intervalMilliseconds;
             _timer.Elapsed += _timer_Elapsed;
@@ -78,115 +122,68 @@ namespace ThwargLauncher
             _map.CommandsReceivedEvent += MapCommandsReceivedEvent;
         }
 
-        void MapCommandsReceivedEvent(GameSession session)
+        private void MapCommandsReceivedEvent(GameSession session)
         {
-            Logger.WriteError("QWQ Thwarg Received channel Watch Event");
-            _rereadRequested = true;
             PerformWork();
         }
-        public void Stop() // main thread
+
+        public void Stop()
         {
             _timer.Stop();
+            _map.CommandsReceivedEvent -= MapCommandsReceivedEvent;
+            lock (_workLock) _stopped = true;
         }
-        public void QueueReread() // main thread
+
+        public void QueueReread()
         {
-            lock (_locker)
-            {
-                if (!_rereadRequested)
-                {
-                    _rereadRequested = true;
-                }
-            }
+            System.Threading.Interlocked.Exchange(ref _rereadRequested, 1);
         }
-        void _timer_Elapsed(object sender, System.Timers.ElapsedEventArgs e)
+
+        private void _timer_Elapsed(object sender, System.Timers.ElapsedEventArgs e)
         {
-            // Avoid doing work again if we did it recently (presumably from map event)
-            if ((DateTime.UtcNow - _lastWork).TotalMilliseconds < this._timer.Interval / 2) { return; }
             PerformWork();
         }
+
+        // Timer and watcher callbacks share a single consumer. A change arriving
+        // during a pass schedules one more pass, without losing the last wake-up.
         private void PerformWork()
         {
-            // Avoid reentrancy
-            if (_isWorking) { return; }
-            try
+            if (System.Threading.Interlocked.Exchange(ref _pending, 1) != 0) return;
+            lock (_workLock)
             {
-                _isWorking = true;
-                // Simple launch doesn't do any process management or tracking or any of this stuff
-                if (!Globals.IsSimple)
+                while (!_stopped && System.Threading.Interlocked.Exchange(ref _pending, 0) != 0)
                 {
-                    if (ShouldWeCleanup())
+                    try
                     {
-                        PerformCleanupOldProcessFiles();
-                    }
-                    if (ShouldWeReadProcessFiles())
-                    {
+                        CheckExitedClients();
+                        if (Globals.IsSimple) continue;
+                        bool refresh = System.Threading.Interlocked.Exchange(ref _rereadRequested, 0) != 0;
+                        if (refresh || DateTime.UtcNow - _lastCleanupUtc > _cleanupInterval)
+                            PerformCleanupOldProcessFiles();
                         PerformReadProcessFiles();
+                        if (ShouldWeReadServerStats()) Task.Run((Action)PerformReadServerStats);
+                        if (ShouldWeCheckCharacterFile()) PerformCheckCharacterFile();
+                        if (ShouldWeCheckGameClientLocations()) PerformCheckGameClientLocations();
+                        SendAndReceiveCommands();
+                        UpdateUiIfNeeded();
                     }
-                    if (ShouldWeReadServerStats())
-                    {
-                        PerformReadServerStats();
-                    }
-                    if (ShouldWeCheckCharacterFile())
-                    {
-                        PerformCheckCharacterFile();
-                    }
-                    if (ShouldWeCheckGameClientLocations())
-                    {
-                        PerformCheckGameClientLocations();
-                    }
-                    CheckLiveProcessFiles();
-                    SendAndReceiveCommands();
-                    ProcessAnyPendingCommnds();
-                    UpdateUiIfNeeded();
+                    catch (Exception exc) { Logger.WriteError("Game monitor: " + exc); }
                 }
-                _lastWork = DateTime.UtcNow;
-            }
-            finally
-            {
-                _isWorking = false;
             }
         }
-        private bool ShouldWeCleanup()
+
+        internal void CheckExitedClients()
         {
-            bool forceCleanup = false; // for debugging use
-            if (forceCleanup || _lastCleanupUtc == DateTime.MinValue)
+            foreach (var session in _map.GetAllGameSessions())
             {
-                return true;
+                if (session.Status == ServerAccountStatusEnum.Starting ||
+                    session.Client == null || !session.Client.HasExited) continue;
+                if (!_map.Remove(session)) continue;
+                NotifyGameChange(session, GameChangeType.EndGame);
+                if (session.Confirmed && !session.SuppressRelaunch && !Globals.IsSimple) OnGameDied(EventArgs.Empty);
+                TryToDeleteFile(ThwargFilter.LaunchControl.GetProcessRequestPath(session.ProcessId, session.StartUtc.Ticks));
+                QueueReread();
             }
-            TimeSpan elapsed = DateTime.UtcNow - _lastCleanupUtc;
-            if (elapsed > _cleanupInterval)
-            {
-                return true;
-            }
-            lock (_locker)
-            {
-                if (_rereadRequested)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        private bool ShouldWeReadProcessFiles()
-        {
-            bool forceRead = false; // for debugging use
-            if (forceRead || _lastReadProcesFilesUtc == DateTime.MinValue)
-            {
-                return true;
-            }
-            TimeSpan elapsed = DateTime.UtcNow - _lastReadProcesFilesUtc;
-            if (elapsed > _rereadProcessFilesInterval)
-            {
-                return true;
-            }
-            lock (_locker)
-            {
-                if (_rereadRequested)
-                {
-                    return true;
-                }
-            }
-            return false;
         }
         private bool ShouldWeReadServerStats()
         {
@@ -207,40 +204,6 @@ namespace ThwargLauncher
         /// <summary>
         /// Check all process files mod dates, to see if recent
         /// </summary>
-        private void CheckLiveProcessFiles()
-        {
-            var deadGames = new List<GameSession>();
-            foreach (var gameSession in _map.GetAllGameSessions())
-            {
-                string heartbeatFile = gameSession.ProcessStatusFilepath;
-                var status = GetStatusFromHeartbeatFileTime(gameSession);
-                if (status == ServerAccountStatusEnum.None)
-                {
-                    Logger.WriteDebug("Found dead game: {0}", gameSession.Description);
-                    deadGames.Add(gameSession);
-                }
-                else
-                {
-                    // Handle orphan games that never got a heartbeat
-                    if (status == ServerAccountStatusEnum.Warning && gameSession.LastGoodStatusUtc == DateTime.MinValue)
-                    {
-                        status = ServerAccountStatusEnum.None;
-                    }
-                    if (gameSession.Status != status)
-                    {
-                        Logger.WriteDebug("Found orphan game {0}, changing status from {1} to {2}", gameSession.Description, gameSession.Status, status);
-                        gameSession.Status = status;
-                        NotifyGameChange(gameSession, GameChangeType.ChangeStatus);
-                    }
-                }
-            }
-            foreach (var deadGame in deadGames)
-            {
-                deadGame.Status = ServerAccountStatusEnum.None;
-                Logger.WriteDebug("Removing dead game: {0}", deadGame.Description);
-                RemoveSessionByPidKey(deadGame.ProcessIdKey);
-            }
-        }
         private bool ShouldWeCheckCharacterFile()
         {
             var elapsed = (DateTime.UtcNow - _lastCheckedCharacterFileUtc);
@@ -276,7 +239,7 @@ namespace ThwargLauncher
                 if (session.Status != ServerAccountStatusEnum.Running)
                     continue;
 
-                if (session.WindowHwnd == null || session.WindowHwnd == (IntPtr)0)
+                if (session.WindowHwnd == IntPtr.Zero)
                 {
                     if (session.ProcessId != 0)
                     {
@@ -374,34 +337,25 @@ namespace ThwargLauncher
         }
         private void SendAndReceiveCommands()
         {
-            foreach (var gameSession in _map.GetAllGameSessions())
+            var writer = new ThwargFilter.Channels.ChannelWriter();
+            foreach (var session in _map.GetAllGameSessions())
             {
-                if (gameSession.GameChannel != null)
+                var channel = session.GameChannel;
+                if (channel == null || session.Client.HasExited) continue;
+                try
                 {
-                    if (gameSession.GameChannel.NeedsToWrite)
-                    {
-                        var writer = new ThwargFilter.Channels.ChannelWriter();
-                        writer.WriteCommandsToFile(gameSession.GameChannel);
-                    }
-                    if (true)
-                    {
-                        var writer = new ThwargFilter.Channels.ChannelWriter();
-                        writer.ReadCommandsFromFile(gameSession.GameChannel);
-                    }
+                    if (channel.NeedsToWrite) writer.WriteCommandsToFile(channel);
                 }
-            }
-        }
-        private void ProcessAnyPendingCommnds()
-        {
-            foreach (var gameSession in _map.GetAllGameSessions())
-            {
-                if (gameSession.GameChannel != null)
+                catch (Exception exc) { Logger.WriteError("Command write will retry: " + exc.Message); }
+                try { writer.ReadCommandsFromFile(channel); }
+                catch (Exception exc) { Logger.WriteError("Command read failed: " + exc.Message); }
+
+                ThwargFilter.Channels.Command cmd;
+                while ((cmd = channel.DequeueInbound()) != null)
                 {
-                    var cmd = gameSession.GameChannel.DequeueInbound();
-                    if (cmd != null && cmd.CommandString != null)
-                    {
-                        NotifyGameCommand(gameSession, cmd.CommandString);
-                    }
+                    if (string.IsNullOrWhiteSpace(cmd.CommandString)) continue;
+                    try { NotifyGameCommand(session, cmd.CommandString); }
+                    catch (Exception exc) { Logger.WriteError("Command processing failed: " + exc.Message); }
                 }
             }
         }
@@ -425,336 +379,173 @@ namespace ThwargLauncher
         /// Read all process files
         ///  Check if any characters have changed
         /// </summary>
+        internal static bool MatchesInstance(ThwargFilter.HeartbeatGameStatus status, int pid,
+            DateTime startUtc, DateTime writtenUtc)
+        {
+            if (status.ProcessId != pid || pid <= 0 || writtenUtc < startUtc) return false;
+            if (status.ProcessStartUtcTicks != 0) return status.ProcessStartUtcTicks == startUtc.Ticks;
+            // 1.4 and older filters only give the uptime rounded down to seconds.
+            return status.UptimeSeconds >= 0 &&
+                Math.Abs((writtenUtc - startUtc).TotalSeconds - status.UptimeSeconds) < 3;
+        }
+
         private void PerformReadProcessFiles()
         {
-            foreach (var gameSession in _map.GetAllGameSessions())
+            foreach (var session in _map.GetAllGameSessions())
             {
-                string heartbeatFile = gameSession.ProcessStatusFilepath;
-                if (string.IsNullOrEmpty(heartbeatFile))
+                if (session.Client == null || session.Client.HasExited) continue;
+                try
                 {
-                    // This occurs when launching game session
-                    continue;
-                }
-                var response = ThwargFilter.LaunchControl.GetHeartbeatStatus(heartbeatFile);
-                if (!response.IsValid)
-                {
-                    Logger.WriteError(string.Format("Invalid contents in heartbeat file: {0}", heartbeatFile));
-                    continue;
-                }
-                var status = GetStatusFromHeartbeatFileTime(gameSession);
-
-                if (!response.Status.IsOnline)
-                {
-                    int gameInteractionTimeoutSeconds = ConfigSettings.GetConfigInt("GameInteractionTimeoutSeconds", 120);
-                    // ThwargFilter reports !IsOnline if server dispatch quits firing
-                    // but that isn't reliable, as it doesn't fire when not logged in to a character
-                    if (response.Status.LastServerDispatchSecondsAgo > gameInteractionTimeoutSeconds)
+                    string filepath = session.ProcessStatusFilepath;
+                    DateTime writtenUtc = File.GetLastWriteTimeUtc(filepath);
+                    var age = DateTime.UtcNow - writtenUtc;
+                    if (age > _liveInterval)
                     {
-                        status = ServerAccountStatusEnum.None;
-                        Logger.WriteInfo("Killing offline/character screen game");
-                    }
-                }
-                else
-                {
-                    _lastOnlineTimeUtc = DateTime.UtcNow;
-                }
-
-                if (status == ServerAccountStatusEnum.None)
-                {
-                    if (!Globals.NeverKillClients)
-                    {
-                        Process p = TryGetProcessFromId(response.Status.ProcessId);
-                        if (p != null)
+                        // A missing or stalled filter is not evidence of process exit.
+                        if (session.Status == ServerAccountStatusEnum.Running)
                         {
-                            p.Kill();
-                            File.Delete(heartbeatFile);
-                            _map.RemoveGameSessionByProcessId(p.Id);
-                            Logger.WriteDebug("Killing process: " + p.Id.ToString());
-                            OnGameDied(new EventArgs());
+                            session.Status = ServerAccountStatusEnum.Warning;
+                            NotifyGameChange(session, GameChangeType.ChangeStatus);
                         }
+                        continue;
                     }
-                }
+                    var response = ThwargFilter.LaunchControl.GetHeartbeatStatus(filepath);
+                    var status = response.Status;
+                    if (!response.IsValid || !MatchesInstance(status, session.ProcessId, session.StartUtc, writtenUtc)
+                        || !string.Equals(session.AccountName, status.AccountName, StringComparison.Ordinal)
+                        || !string.Equals(session.ServerName, status.ServerName, StringComparison.Ordinal))
+                        continue;
+                    if (!status.IsOnline && session.Status != ServerAccountStatusEnum.Starting &&
+                        status.LastServerDispatchSecondsAgo > ConfigSettings.GetConfigInt("GameInteractionTimeoutSeconds", 120)
+                        && !Globals.NeverKillClients)
+                    {
+                        session.Client.Kill();
+                        continue;
+                    }
+                    if (session.LastGoodStatusUtc == writtenUtc && session.Status == ServerAccountStatusEnum.Running
+                        && age < _warningInterval) continue;
 
-                bool newGame = false;
-                bool changedGame = false;
-                bool changedStatus = false;
-                if (gameSession.AccountName == null)
-                {
-                    newGame = true;
+                    bool first = session.GameChannel == null;
+                    _map.StartSessionWatcher(session);
+                    var previous = session.Status;
+                    if (previous != ServerAccountStatusEnum.Starting)
+                        session.Status = age < _warningInterval ? ServerAccountStatusEnum.Running : ServerAccountStatusEnum.Warning;
+                    if (status.IsOnline && session.Status == ServerAccountStatusEnum.Running) session.Confirmed = true;
+                    session.LastGoodStatusUtc = writtenUtc;
+                    session.UptimeSeconds = status.UptimeSeconds;
+                    string character = status.ActualCharacterName ?? status.CharacterName;
+                    if (character == "LoginNotComplete") character = null;
+                    bool changed = session.CharacterName != character;
+                    session.CharacterName = character;
+                    bool teamChanged = session.TeamList != status.TeamList;
+                    if (teamChanged) session.AssignTeamSetFromString(status.TeamList);
+                    if (first)
+                    {
+                        NotifyGameChange(session, GameChangeType.StartGame);
+                        if (!_configurator.ContainsThwargFilterPath(status.ThwargFilterFilePath))
+                            _configurator.AddGameConfig(new Configurator.GameConfig
+                            {
+                                ThwargFilterPath = status.ThwargFilterFilePath,
+                                ThwargFilterVersion = status.ThwargFilterVersion
+                            });
+                    }
+                    else if (changed) NotifyGameChange(session, GameChangeType.ChangeGame);
+                    else if (previous != session.Status) NotifyGameChange(session, GameChangeType.ChangeStatus);
+                    if (teamChanged) NotifyGameChange(session, GameChangeType.ChangeTeam);
                 }
-                else if (gameSession.AccountName != response.Status.AccountName
-                    || gameSession.ServerName != response.Status.ServerName)
-                {
-                    // This doesn't make sense and shouldn't happen
-                    // Account & Server should be fixed for the life of a game session
-                    Logger.WriteError(string.Format("Account/Server change in heartbeat file!: {0}", heartbeatFile));
-                    changedGame = true;
-                }
-                else if (gameSession.CharacterName != response.Status.CharacterName)
-                {
-                    changedGame = true;
-                }
-                else if (gameSession.Status != status)
-                {
-                    changedStatus = true;
-                    gameSession.Status = status;
-                }
-                UpdateGameSessionFromHeartbeatStatus(gameSession, heartbeatFile, response);
-                if (newGame)
-                {
-                    NotifyGameChange(gameSession, GameChangeType.StartGame);
-                }
-                else if (changedGame)
-                {
-                    NotifyGameChange(gameSession, GameChangeType.ChangeGame);
-                }
-                else if (changedStatus)
-                {
-                    NotifyGameChange(gameSession, GameChangeType.ChangeStatus);
-                }
+                catch (Exception exc) { Logger.WriteError("Reading game status: " + exc.Message); }
             }
-            _lastReadProcesFilesUtc = DateTime.UtcNow;
         }
-        class ServerPlayerCount { public string server; public string date; public int count; public string age; }
+
+        class ServerPlayerCount
+        {
+            public string Server { get; set; }
+            public int Count { get; set; }
+            public string Age { get; set; }
+        }
         private void PerformReadServerStats()
         {
             try
             {
-                string res;
                 string url = Properties.Settings.Default.ServerCountUrl;
                 using (var wc = new WebClient())
                 {
                     string datastr = wc.DownloadString(url);
-                    dynamic dyn = JsonConvert.DeserializeObject(datastr);
-                    foreach (var obj in dyn)
+                    foreach (var data in JsonConvert.DeserializeObject<List<ServerPlayerCount>>(datastr))
                     {
-                        var data = new ServerPlayerCount();
-                        data.count = int.Parse(obj["count"].ToString());
-                        data.age = obj["age"].ToString();
-                        data.server = obj["server"].ToString();
-                        data.date = obj["date"].ToString();
-
-                        // TODO - think about this cross-thread call
-                        ServerManager.UpdatePlayerCount(data.server, data.count, data.age);
+                        System.Windows.Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+                            ServerManager.UpdatePlayerCount(data.Server, data.Count, data.Age)));
                     }
                 }
             }
             catch (Exception exc)
             {
-                // hmm
-            }
-        }
-        private static Process TryGetProcessFromId(int pid)
-        {
-            try
-            {
-                Process p = Process.GetProcessById(pid);
-                return p;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-        private void UpdateGameSessionFromHeartbeatStatus(GameSession gameSession,
-        string filepath, ThwargFilter.LaunchControl.HeartbeatResponse response)
-        {
-            gameSession.ProcessStatusFilepath = filepath;
-            if (!response.IsValid) { return; }
-            gameSession.AccountName = response.Status.AccountName;
-            gameSession.ServerName = response.Status.ServerName;
-            gameSession.CharacterName = response.Status.CharacterName;
-            if (gameSession.ProcessId != response.Status.ProcessId)
-            {
-                int oldpid = gameSession.ProcessId;
-                _map.SetGameSessionProcessId(gameSession, response.Status.ProcessId);
-            }
-            if (gameSession.GameChannel == null)
-            {
-                CreateGameChannel(response.Status.ProcessId, gameSession);
-            }
-            gameSession.UptimeSeconds = response.Status.UptimeSeconds;
-            if (gameSession.TeamList != response.Status.TeamList)
-            {
-                gameSession.AssignTeamSetFromString(response.Status.TeamList);
-                NotifyGameChange(gameSession, GameChangeType.ChangeTeam);
-            }
-        }
-        private void CreateGameChannel(int processId, GameSession gameSession)
-        {
-            gameSession.GameChannel = ThwargFilter.Channels.Channel.MakeLauncherChannel(processId);
-            _map.StartSessionWatcher(gameSession);
-        }
-        private ServerAccountStatusEnum GetStatusFromHeartbeatFileTime(GameSession gameSession)
-        {
-            if (gameSession.Status == ServerAccountStatusEnum.Starting) { return ServerAccountStatusEnum.Starting; }
-            if (string.IsNullOrEmpty(gameSession.ProcessStatusFilepath))
-            {
-                if (gameSession.Status == ServerAccountStatusEnum.Running)
-                {
-                    return ServerAccountStatusEnum.Warning;
-                }
-                else
-                {
-                    return gameSession.Status;
-                }
-            }
-            string heartbeatFile = gameSession.ProcessStatusFilepath;
-            DateTime writtenUtc = File.GetLastWriteTimeUtc(heartbeatFile);
-            if (writtenUtc > gameSession.LastGoodStatusUtc)
-            {
-                gameSession.LastGoodStatusUtc = writtenUtc;
-            }
-            TimeSpan elapsed = (DateTime.UtcNow - writtenUtc);
-            if (elapsed < _warningInterval)
-            {
-                return ServerAccountStatusEnum.Running;
-            }
-            else
-            {
-                if (elapsed > _liveInterval)
-                {
-                    return ServerAccountStatusEnum.None;
-                }
-                else
-                {
-                    return ServerAccountStatusEnum.Warning;
-                }
+                Logger.WriteDebug("Player count unavailable: " + exc.Message);
             }
         }
         private void PerformCleanupOldProcessFiles()
         {
-            DirectoryInfo dir = new DirectoryInfo(ThwargFilter.FileLocations.GetRunningFolder());
-            var filepathsToDelete = new List<string>();
-            foreach (var fileInfo in dir.EnumerateFiles("game_*.txt"))
+            var dir = new DirectoryInfo(ThwargFilter.FileLocations.GetRunningFolder());
+            foreach (var file in dir.EnumerateFiles("game_*.txt"))
             {
-                int processId = 0;
-                if (fileInfo.Extension == ".txt")
+                int pid = ThwargFilter.FileLocations.GetProcessIdFromGameHeartbeatFilepath(file.Name);
+                if (pid <= 0 || _map.GetGameSessionByProcessId(pid) != null) continue;
+                if (DateTime.UtcNow - file.LastWriteTimeUtc > _liveInterval)
                 {
-                    processId = ThwargFilter.FileLocations.GetProcessIdFromGameHeartbeatFilepath(fileInfo.Name);
-                    TimeSpan elapsed = (DateTime.UtcNow - fileInfo.LastWriteTimeUtc);
-                    if (elapsed < _liveInterval)
-                    {
-                        if (_map.HasGameSessionByProcessId(processId))
-                        {
-                            // This is a known game we are monitoring
-                        }
-                        else
-                        {
-                            // This is an unknown game
-                            TryToAddGameFromHeartbeatFile(fileInfo.FullName, processId);
-                        }
-                    }
-                    else
-                    {
-                        RemoveDeadSessionByPid(processId);
-                        processId = 0;
-                    }
+                    TryToDeleteFile(file.FullName);
+                    continue;
                 }
-                if (processId == 0)
-                {
-                    // dead
-                    filepathsToDelete.Add(fileInfo.FullName);
-                }
-                else
-                {
-                    // We found it & added it up above in TryToAddGameFromHeartbeatFile
-                }
+                TryToAddGameFromHeartbeatFile(file, pid);
             }
-            foreach (var fileInfo in dir.EnumerateFiles("incmds_*.txt"))
+            foreach (var pattern in new[] { "incmds_*.txt", "outcmds_*.txt", "incmds_*.receipt", "outcmds_*.receipt" })
             {
-                TimeSpan elapsed = (DateTime.UtcNow - fileInfo.LastWriteTimeUtc);
-                if (elapsed > _liveInterval)
+                foreach (var file in dir.EnumerateFiles(pattern))
                 {
-                    filepathsToDelete.Add(fileInfo.FullName);
+                    int pid;
+                    if (DateTime.UtcNow - file.LastWriteTimeUtc > _liveInterval &&
+                        int.TryParse(Path.GetFileNameWithoutExtension(file.Name).Split('_').Last(), out pid) &&
+                        _map.GetGameSessionByProcessId(pid) == null)
+                        TryToDeleteFile(file.FullName);
                 }
-            }
-            foreach (var fileInfo in dir.EnumerateFiles("outcmds_*.txt"))
-            {
-                TimeSpan elapsed = (DateTime.UtcNow - fileInfo.LastWriteTimeUtc);
-                if (elapsed > _liveInterval)
-                {
-                    filepathsToDelete.Add(fileInfo.FullName);
-                }
-            }
-            foreach (string filepath in filepathsToDelete)
-            {
-                File.Delete(filepath);
             }
             _lastCleanupUtc = DateTime.UtcNow;
         }
-        private void TryToAddGameFromHeartbeatFile(string filepath, int processId)
+
+        private void TryToAddGameFromHeartbeatFile(FileInfo file, int pid, bool beforeLaunch = false)
         {
-            var response = ThwargFilter.LaunchControl.GetHeartbeatStatus(filepath);
-            if (response.IsValid)
+            var response = ThwargFilter.LaunchControl.GetHeartbeatStatus(file.FullName);
+            // Older filters exclusively lock the file during each heartbeat.
+            if (beforeLaunch && !response.IsValid)
             {
-                var gameSession = _map.GetGameSessionByServerAccount(response.Status.ServerName, response.Status.AccountName);
-                bool newGame = false;
-                if (gameSession == null)
-                {
-                    gameSession = new GameSession();
-                    newGame = true;
-                }
-                UpdateGameSessionFromHeartbeatStatus(gameSession, filepath, response);
-                if (newGame)
-                {
-                    _map.AddGameSession(gameSession);
-                }
-                if (!_configurator.ContainsThwargFilterPath(response.Status.ThwargFilterFilePath))
-                {
-                    var gameConfig = new Configurator.GameConfig()
-                    {
-                        ThwargFilterPath = response.Status.ThwargFilterFilePath,
-                        ThwargFilterVersion = response.Status.ThwargFilterVersion
-                    };
-                    _configurator.AddGameConfig(gameConfig);
-                    Logger.WriteInfo(string.Format(
-                        "ThwargFilter#{0} found: {1}",
-                        _configurator.GetNumberGameConfigs(),
-                        gameConfig));
-                }
-                NotifyGameChange(gameSession, GameChangeType.StartGame);
+                System.Threading.Thread.Sleep(20);
+                file.Refresh();
+                if (!file.Exists) return;
+                response = ThwargFilter.LaunchControl.GetHeartbeatStatus(file.FullName);
             }
-        }
-        private void RemoveDeadSessionByPid(int processId)
-        {
-            string pidkey = GameSessionMap.GetProcessIdKey(processId);
-            RemoveSessionByPidKey(pidkey);
-        }
-        private void RemoveSessionByPidKey(string pidkey)
-        {
-            var gameSession = _map.RemoveGameSessionByProcessIdKey(pidkey);
-            if (gameSession != null)
+            var status = response.Status;
+            if (!response.IsValid || status.ProcessId != pid || string.IsNullOrEmpty(status.AccountName)
+                || string.IsNullOrEmpty(status.ServerName)) return;
+            Process process = null;
+            try
             {
-                gameSession.StopSessionWatcher();
-                gameSession.Status = ServerAccountStatusEnum.None;
-                NotifyGameChange(gameSession, GameChangeType.EndGame);
-                string gamePath = gameSession.ProcessStatusFilepath;
-                if (File.Exists(gamePath))
+                process = Process.GetProcessById(pid);
+                var handle = process.Handle;
+                if (process.HasExited ||
+                    !MatchesInstance(status, pid, process.StartTime.ToUniversalTime(), file.LastWriteTimeUtc)) return;
+                if (!IsClientExecutable(process.MainModule.FileName, status)) return;
+                var session = _map.StartLaunchingSession(status.ServerName, status.AccountName);
+                if (session == null) return;
+                try
                 {
-                    CheckGameStatusFile(gameSession);
-                    TryToDeleteFile(gamePath);
+                    _map.BindProcess(session, process);
+                    process = null; // The session now owns this handle.
+                    session.Confirmed = status.IsOnline;
                 }
+                finally { _map.EndLaunchingSession(session); }
             }
-        }
-        private void CheckGameStatusFile(GameSession gameSession)
-        {
-            string heartbeatFile = gameSession.ProcessStatusFilepath;
-            if (string.IsNullOrEmpty(heartbeatFile))
-            {
-                // This occurs when launching game session
-                return;
-            }
-            var response = ThwargFilter.LaunchControl.GetHeartbeatStatus(heartbeatFile);
-            if (!response.IsValid) { return; }
-            if (!string.IsNullOrEmpty(response.Status.ActualServerName))
-            {
-                if (response.Status.ActualServerName != gameSession.ServerName)
-                {
-                    var msg = $"Wrong server, requested '{gameSession.ServerName}' but found '{response.Status.ActualServerName}'";
-                    Logger.WriteInfo(msg);
-                }
-            }
+            catch (ArgumentException) { } // Client has already exited.
+            catch (Exception exc) { Logger.WriteError("Cannot identify game client: " + exc.Message); }
+            finally { process?.Dispose(); }
         }
         private void TryToDeleteFile(string filepath)
         {
@@ -777,11 +568,7 @@ namespace ThwargLauncher
         /// </summary>
         public void RemoveAllSessions()
         {
-            var keys = _map.GetAllProcessIdKeys().ToList();
-            foreach (var key in keys)
-            {
-                RemoveSessionByPidKey(key);
-            }
+            foreach (var session in _map.GetAllGameSessions()) _map.Remove(session);
         }
         private void NotifyGameChange(GameSession gameSession, GameChangeType changeType)
         {
@@ -802,11 +589,11 @@ namespace ThwargLauncher
             var pid = inboundGameSession.ProcessId;
             try
             {
-                if (!Globals.NeverKillClients)
+                if (!Globals.NeverKillClients && inboundGameSession.Client != null &&
+                    _map.GetGameSessionByProcessId(pid) == inboundGameSession && !inboundGameSession.Client.HasExited)
                 {
-                    var process = Process.GetProcessById(pid);
-                    process.Kill();
-                    this.RemoveGameByPidAndNotifyLauncher(pid);
+                    inboundGameSession.SuppressRelaunch = true;
+                    inboundGameSession.Client.Kill();
                 }
             }
             catch (Exception exc)
@@ -840,15 +627,6 @@ namespace ThwargLauncher
             Properties.Settings.Default.SaveGameWindows = true;
             Properties.Settings.Default.RestoreGameWindows = true;
             Properties.Settings.Default.Save();
-        }
-        public void RemoveGameByPid(int processId)
-        {
-            RemoveDeadSessionByPid(processId);
-        }
-        public void RemoveGameByPidAndNotifyLauncher(int processId)
-        {
-            RemoveDeadSessionByPid(processId);
-            OnGameDied(new EventArgs());
         }
     }
 }

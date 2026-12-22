@@ -92,7 +92,7 @@ namespace FunctionalFun.UI
 
         public static void SetBoundPassword(DependencyObject dp, string value)
         {
-            dp.SetValue(BoundPassword, value);
+            dp.SetCurrentValue(BoundPassword, value);
         }
 
         private static bool GetUpdatingPassword(DependencyObject dp)

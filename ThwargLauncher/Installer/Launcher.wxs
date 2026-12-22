@@ -1,0 +1,85 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <?ifdef LabId ?>
+    <?define Scope="perUser" ?>
+    <?define RegGuid="*" ?>
+    <?define Root="HKCU" ?>
+    <?define Base="LocalAppDataFolder" ?>
+    <?define RegKey="Software\Thwargle Games\UpgradeTests\$(var.LabId)" ?>
+    <?define Parent="ThwargTest-$(var.LabId)" ?>
+    <?define Identity="$(var.LabId)" ?>
+    <?define Name="ThwargLauncher test $(var.LabId)" ?>
+  <?else ?>
+    <?define Scope="perMachine" ?>
+    <?define RegGuid="534845BF-ED5A-4898-BEBA-55464386A2B9" ?>
+    <?define Root="HKLM" ?>
+    <?define Base="ProgramFilesFolder" ?>
+    <?define RegKey="Software\Thwargle Games\ThwargLauncher" ?>
+    <?define Parent="Thwargle Games" ?>
+    <?define Identity="FEB2E1D3-6E17-4EC1-A634-9F806BEAAE54" ?>
+    <?define Name="ThwargLauncher" ?>
+  <?endif ?>
+  <Package Name="$(var.Name)" Manufacturer="Thwargle Games" Language="1033" Version="$(var.Version)"
+           UpgradeCode="$(var.Identity)" Scope="$(var.Scope)" InstallerVersion="500" Compressed="yes">
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <!-- Remove the old product INSIDE the install transaction so a failure restores it. -->
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of ThwargLauncher is installed." />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="ExistingInstall" Root="$(var.Root)" Key="$(var.RegKey)" Name="Path" Type="raw" Bitness="always32" />
+    </Property>
+    <Property Id="NET48">
+      <RegistrySearch Id="Framework" Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" Name="Release" Type="raw" Bitness="always32" />
+    </Property>
+    <Launch Condition="Installed OR NET48 &gt;= &quot;#528040&quot;" Message="Install Microsoft .NET Framework 4.8 before running ThwargLauncher setup." />
+    <Launch Condition="Installed OR NOT RollbackDisabled" Message="Enable Windows Installer rollback before installing ThwargLauncher." />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" />
+    <Icon Id="LauncherIcon" SourceFile="$(var.Source)\Images\ThwargLogo.ico" />
+    <Property Id="ARPPRODUCTICON" Value="LauncherIcon" />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Source)\EULA.rtf" />
+
+    <StandardDirectory Id="$(var.Base)">
+      <Directory Id="Company" Name="$(var.Parent)">
+        <Directory Id="INSTALLFOLDER" Name="ThwargLauncher">
+          <Directory Id="Images" Name="Images">
+            <Directory Id="Backgrounds" Name="backgrounds" />
+          </Directory>
+          <Component Id="Registration" Guid="$(var.RegGuid)">
+            <RegistryValue Root="$(var.Root)" Key="$(var.RegKey)" Name="Path" Value="[INSTALLFOLDER]" Type="string" />
+            <RegistryValue Root="$(var.Root)" Key="$(var.RegKey)" Name="Version" Value="$(var.Version)" Type="string" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <?ifndef LabId ?>
+      <StandardDirectory Id="ProgramMenuFolder">
+        <Directory Id="Menu" Name="ThwargLauncher">
+          <Component Id="MenuFolder" Guid="63E2417C-10B2-4878-9650-4B8E782C1BD2">
+            <CreateFolder />
+            <RemoveFolder Id="Menu" On="uninstall" />
+          </Component>
+        </Directory>
+      </StandardDirectory>
+      <StandardDirectory Id="DesktopFolder" />
+    <?endif ?>
+    <Feature Id="Launcher" Title="ThwargLauncher" Level="1">
+      <ComponentRef Id="Registration" />
+      <?ifndef LabId ?>
+        <ComponentRef Id="MenuFolder" />
+      <?endif ?>
+      <ComponentGroupRef Id="Payload" />
+    </Feature>
+    <Binary Id="Guard" SourceFile="$(var.Guard)" />
+    <CustomAction Id="CheckClients" BinaryRef="Guard" DllEntry="CheckClients" Execute="immediate" Return="check" />
+    <?ifdef LabId ?>
+      <!-- Available only in isolated test packages. Fail the installation script after writing the files. -->
+      <CustomAction Id="SimulateFailure" BinaryRef="Guard" DllEntry="FailUpgradeTest" Execute="deferred" Return="check" />
+    <?endif ?>
+    <InstallExecuteSequence>
+      <Custom Action="CheckClients" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <?ifdef LabId ?>
+        <Custom Action="SimulateFailure" After="InstallFiles" Condition="FAILUPGRADE=1" />
+      <?endif ?>
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

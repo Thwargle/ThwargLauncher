@@ -1,0 +1,20 @@
+<Window x:Class="ThwargLauncher.UpdateWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ThwargLauncher updates" Icon="../Images/ThwargLogo.ico"
+        Width="462" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen" Background="#191B1F" Foreground="#FFF4DA">
+    <StackPanel Margin="24">
+        <TextBlock Name="Heading" Text="Checking for updates…" FontSize="19" FontWeight="SemiBold" Foreground="#FFFFB619" />
+        <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto" Margin="0,14,0,0">
+            <TextBlock Name="Details" TextWrapping="Wrap" LineHeight="20" />
+        </ScrollViewer>
+        <TextBlock Name="Status" TextWrapping="Wrap" Margin="0,16,0,10" />
+        <ProgressBar Name="Progress" Height="6" IsIndeterminate="True" Foreground="#FFFFB619" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+            <Button Name="Cancel" Click="Dismiss" Content="Cancel" Padding="16,6" IsCancel="True" />
+            <Button Name="Install" Click="Download" Content="Download and install" Background="#FFF6D18F"
+                    Padding="16,6" Margin="10,0,0,0" Visibility="Collapsed" />
+        </StackPanel>
+    </StackPanel>
+</Window>

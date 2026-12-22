@@ -15,7 +15,7 @@
                         </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
-                <DataGridTextColumn Header="Name" Binding="{Binding Name,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}"></DataGridTextColumn>
+                <DataGridTextColumn Header="Name" Binding="{Binding Name,Mode=TwoWay,UpdateSourceTrigger=LostFocus}"></DataGridTextColumn>
                 <DataGridTextColumn Header="Description" Binding="{Binding Description,Mode=TwoWay}"></DataGridTextColumn>
                 <DataGridTextColumn Header="Active Accounts" Binding="{Binding ActiveAccounts,Mode=OneWay}"></DataGridTextColumn>
                 <DataGridTextColumn Header="Active Servers" Binding="{Binding ActiveServers,Mode=OneWay}"></DataGridTextColumn>

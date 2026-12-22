@@ -42,7 +42,7 @@ namespace ThwargLauncher
         private System.Collections.Concurrent.ConcurrentQueue<LaunchItem> _launchConcurrentQueue =
             new System.Collections.Concurrent.ConcurrentQueue<LaunchItem>();
 
-        internal MainWindow(MainWindowViewModel mainWindowViewModel, GameSessionMap gameSessionMap, GameMonitor gameMonitor)
+        internal MainWindow(MainWindowViewModel mainWindowViewModel, GameSessionMap gameSessionMap, GameMonitor gameMonitor, bool? autoLaunchOnStart = null)
         {
             if (mainWindowViewModel == null) { throw new Exception("Null MainWindowViewModel in MainWindow()"); }
             if (gameSessionMap == null) { throw new Exception("Null GameSessionMap in MainWindow()"); }
@@ -56,19 +56,13 @@ namespace ThwargLauncher
             _launchWorker = new LaunchWorker(_worker, _gameSessionMap);
             _launchWorker.ReportAccountStatusEvent += (accountStatus, item) => UpdateAccountStatus(accountStatus, item);
             _launchWorker.ReportLaunchItemStatusEvent += LauncherReportingLaunchItemStatusEvent;
-            _launchWorker.ProgressChangedEvent += _worker_ProgressChanged;
             _launchWorker.WorkerCompletedEvent += _worker_RunWorkerCompleted;
             _uicontext = SynchronizationContext.Current;
 
             _viewModel.OpeningSimpleLauncherEvent += () => this.Hide();
             _viewModel.LaunchingSimpleGameEvent += (li) => this.LaunchSimpleClient(li);
 
-            _autoLaunchOnStart = Properties.Settings.Default.AutoLaunchOnStart;
-
-            if (!Properties.Settings.Default.SkipAutoUpdate)
-            {
-                CheckForProgramUpdate();
-            }
+            _autoLaunchOnStart = autoLaunchOnStart ?? Properties.Settings.Default.AutoLaunchOnStart;
 
             InitializeComponent();
             DataContext = _viewModel;
@@ -92,16 +86,16 @@ namespace ThwargLauncher
                 LaunchGame();
             }
 
-            AppSettings.WpfWindowPlacementSetting.Persist(this);
+            AppSettings.WpfWindowPlacementSetting.Persist(this, alreadySaved: () => _savedForUpdate);
         }
 
         private void LauncherReportingLaunchItemStatusEvent(GameStatusNotice statusNotice, LaunchItem launchItem, int serverIndex, int serverTotal)
         {
-            if (statusNotice.IsWrongServer)
-            {
-                // TODO - 2020-08-12, Need to test this
-                MessageBox.Show(statusNotice.StatusText, "Wrong Server");
-            }
+            if (statusNotice.IsFailure)
+                Dispatcher.BeginInvoke(new Action(() => ShowErrorMessage(statusNotice.StatusText)));
+            else if (!string.IsNullOrEmpty(statusNotice.StatusText))
+                Dispatcher.BeginInvoke(new Action(() => lblWorkerProgress.Content =
+                    string.Format("{0}/{1} - {2}", serverIndex, serverTotal, statusNotice.StatusText)));
         }
 
         void StartStopTimerIfAutoChecked()
@@ -159,27 +153,10 @@ namespace ThwargLauncher
             try
             {
 
-                if (!Properties.Settings.Default.HaveImportedProfileServers)
+                if (ServerManager.IsLoaded && !Properties.Settings.Default.HaveImportedProfileServers)
                 {
                     var persister = new GameManagement.ServerPersister(ServerManager.GetServerDataFolder());
-                    var allServers = persister.GetWildWestServerList();
-                    foreach (var serverName in GetAllProfileServerNames())
-                    {
-                        var existingServer = ServerManager.ServerList.FirstOrDefault(qq => streqi(qq.ServerName, serverName));
-                        if (existingServer == null)
-                        {
-                            var servData = allServers.FirstOrDefault(qq => streqi(qq.ServerName, serverName));
-                            if (servData != null)
-                            {
-                                var model = ServerModel.Create(servData);
-                                ServerManager.ServerList.Add(model);
-                            }
-                            else
-                            {
-                                Logger.WriteInfo($"Ignoring unknown server '{serverName}'");
-                            }
-                        }
-                    }
+                    if (!persister.ImportProfileServers(GetAllProfileServerNames(), persister.GetWildWestServerList())) return;
                     Properties.Settings.Default.HaveImportedProfileServers = true;
                     Properties.Settings.Default.Save();
                 }
@@ -189,22 +166,15 @@ namespace ThwargLauncher
                 Logger.WriteError("Failed to import profile servers: " + exc.ToString());
             }
         }
-        /// <summary>
-        /// Check if two strings match (case-insensitive, culture invariant)
-        /// </summary>
-        private static bool streqi(string txt1, string txt2)
-        {
-            return string.Equals(txt1, txt2, StringComparison.InvariantCultureIgnoreCase);
-        }
         private IList<string> GetAllProfileServerNames()
         {
             var serverNameSet = new HashSet<string>();
             var mgr = new ProfileManager();
-            foreach (var profile in mgr.GetAllProfiles())
+            foreach (var profile in mgr.GetAllProfiles(requireAll: true))
             {
                 foreach (var serverName in profile.GetAllServerNames())
                 {
-                    serverNameSet.Add(serverName.ToUpperInvariant());
+                    serverNameSet.Add(serverName);
                 }
             }
             return serverNameSet.ToList();
@@ -226,23 +196,6 @@ namespace ThwargLauncher
             catch
             {
                 return true;
-            }
-        }
-        private void CheckForProgramUpdate()
-        {
-            // run the updater application if it is where we expect it to be (installation root), and wait for it to finish before loading
-            if (System.IO.File.Exists("updater.exe"))
-            {
-                // if we would like to get the exit code of the updater app and log it later, we have it.
-                int exitCode;
-                ProcessStartInfo info = new ProcessStartInfo();
-                info.Arguments = "/silent";
-                info.FileName = "updater.exe";
-                using (Process proc = Process.Start(info))
-                {
-                    proc.WaitForExit();
-                    exitCode = proc.ExitCode;
-                }
             }
         }
         void MainWindowViewModel_PropertyChanged(object sender, PropertyChangedEventArgs e)
@@ -324,11 +277,8 @@ namespace ThwargLauncher
         }
         private void LoadUserAccounts(bool initialLoad = false)
         {
+            if (!initialLoad && !_viewModel.SaveCurrentProfile()) return;
             _viewModel.CreateProfileIfDoesNotExist();
-            if (!initialLoad) // we do not save the first time, because have never yet loaded
-            {
-                SaveCurrentProfile();
-            }
             ReloadKnownAccountsAndCharacters();
             try
             {
@@ -339,13 +289,12 @@ namespace ThwargLauncher
                 ShowErrorMessage("Error loading profile");
             }
         }
-        private void SaveCurrentProfile()
-        {
-            _viewModel.SaveCurrentProfile();
-        }
         private void ReloadKnownAccountsAndCharacters()
         {
+            if (_worker.IsBusy) _launchWorker.CancelForReload();
             _viewModel.ReloadAccounts(OldUsersFilePath);
+            btnAddUsers.IsEnabled = btnEditUsers.IsEnabled = _viewModel.CanEditAccounts;
+            RefreshClientPaths();
             lstUsername.ItemsSource = null;
             lstUsername.ItemsSource = _viewModel.KnownUserAccounts;
         }
@@ -358,20 +307,21 @@ namespace ThwargLauncher
         {
             LaunchGame();
         }
+        private void RefreshClientPaths()
+        {
+            _gameMonitor.SetClientPaths(_viewModel.KnownUserAccounts.Select(a => a.Account), ServerManager.ServerList);
+        }
+
         public void LaunchGame()
         {
+            if (!_viewModel.RetryPendingProfileSave()) return;
+            if (!_viewModel.CanLaunchProfile)
+            {
+                ShowErrorMessage("Reload the accounts and profile before launching.");
+                return;
+            }
             _viewModel.ClientFileLocation = txtLauncherLocation.Text;
             _clientExeLocation = _viewModel.ClientFileLocation;
-            if (string.IsNullOrEmpty(_clientExeLocation))
-            {
-                ShowErrorMessage("Game launcher location required");
-                return;
-            }
-            if (!File.Exists(_clientExeLocation))
-            {
-                ShowErrorMessage(string.Format("Game launcher missing: '{0}'", _clientExeLocation));
-                return;
-            }
             if (!CheckAccountsAndPasswords())
             {
                 return;
@@ -387,19 +337,25 @@ namespace ThwargLauncher
             {
                 if (account.AccountLaunchable)
                 {
-                    accounts[account.AccountName] = 1;
-                    foreach (var server in account.Servers)
+                    foreach (var server in account.SelectedServers)
                     {
                         if (server.ServerSelected)
                         {
+                            accounts[account.AccountName] = 1;
                             ++count;
+                        string client = LaunchItem.ResolvePath(server.CustomLaunchPath, account.Account.CustomLaunchPath, _clientExeLocation);
+                        if (!File.Exists(client))
+                        {
+                            ShowErrorMessage("Game client missing: " + client);
+                            return false;
+                        }
                             if (string.IsNullOrWhiteSpace(account.AccountName))
                             {
                                 // We try not to let this happen, so it should be very rare
                                 ShowErrorMessage("Blank account not allowed");
                                 return false;
                             }
-                            if (string.IsNullOrWhiteSpace(account.Password))
+                            if (string.IsNullOrEmpty(account.Password))
                             {
                                 ++numberBlankPasswords;
                             }
@@ -421,6 +377,10 @@ namespace ThwargLauncher
         }
 
 
+        internal bool LaunchInProgress => _worker.IsBusy || _closing || _closeAfterLaunch;
+        private bool _closeAfterLaunch;
+        private bool _closing;
+        private bool _savedForUpdate;
         private void _worker_RunWorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
         {
             // Just wait - the game monitor checks the character periodically
@@ -447,12 +407,14 @@ namespace ThwargLauncher
                 {
                     lblWorkerProgress.Content = "Launcher Complete";
                 }
-                _gameSessionMap.EndAllLaunchingSessions();
+                _gameMonitor.QueueReread();
             }
             finally
             {
+                ClearLaunchQueue();
                 EnableInterface(true);
                 btnCancel.IsEnabled = false;
+                if (_closeAfterLaunch) Close();
             }
         }
         private void ClearLaunchQueue()
@@ -466,13 +428,17 @@ namespace ThwargLauncher
         }
         private void LaunchSimpleClient(LaunchItem launchItem)
         {
+            if (!_viewModel.AccountsLoaded) return;
             if (_worker.IsBusy)
             {
                 lblWorkerProgress.Content = "Launcher In Use";
+                return;
             }
             else
             {
                 Properties.Settings.Default.Save();
+                RefreshClientPaths();
+                _gameMonitor.DiscoverClients();
                 _launchConcurrentQueue.Enqueue(launchItem);
                 EnableInterface(false);
                 btnCancel.IsEnabled = true;
@@ -481,6 +447,7 @@ namespace ThwargLauncher
         }
         private void LaunchAllClientsOnAllServersOnThread()
         {
+            if (_closeAfterLaunch || _closing || !_viewModel.CanLaunchProfile) return;
             _viewModel.ClientFileLocation = txtLauncherLocation.Text;
             _clientExeLocation = _viewModel.ClientFileLocation;
             if (_worker.IsBusy)
@@ -490,17 +457,18 @@ namespace ThwargLauncher
             else
             {
                 Properties.Settings.Default.Save();
+                if (!_viewModel.RecordProfileLaunch()) return;
                 EnableInterface(false);
                 btnCancel.IsEnabled = true;
                 UpdateConcurrentQueue();
-                _viewModel.RecordProfileLaunch();
                 _launchWorker.LaunchQueue(_launchConcurrentQueue, _clientExeLocation);
             }
         }
         private void UpdateConcurrentQueue()
         {
+            RefreshClientPaths();
             var launchSorter = new LaunchSorter();
-            var launchList = GetLaunchListFromAccountList(_viewModel.KnownUserAccounts.Select(x => x.Account));
+            var launchList = BuildLaunchList(_viewModel, _gameMonitor, _gameSessionMap);
             launchList = launchSorter.SortLaunchList(launchList);
             foreach (var item in launchList.GetLaunchList())
             {
@@ -511,25 +479,29 @@ namespace ThwargLauncher
         private void EnableInterface(bool enable)
         {
             btnLaunch.IsEnabled = enable;
+            btnEditUsers.IsEnabled = btnAddUsers.IsEnabled = enable && _viewModel.CanEditAccounts;
+            btnOpenUsers.IsEnabled = enable;
+            btnLaunch.Visibility = enable ? Visibility.Visible : Visibility.Hidden;
+            btnCancel.Visibility = enable ? Visibility.Hidden : Visibility.Visible;
         }
         /// <summary>
         /// Get all server/accounts that are checked to be launched
         /// AND that are not already running
         /// </summary>
-        /// <param name="accountList"></param>
-        /// <returns></returns>
-        private LaunchSorter.LaunchList GetLaunchListFromAccountList(IEnumerable<UserAccount> accountList)
+        internal static LaunchSorter.LaunchList BuildLaunchList(MainWindowViewModel model, GameMonitor monitor, GameSessionMap sessions)
         {
             var launchList = new LaunchSorter.LaunchList();
-            foreach (var account in accountList)
+            if (!model.CanLaunchProfile) return launchList;
+            monitor.DiscoverClients();
+            foreach (var account in model.KnownUserAccounts.Select(row => row.Account))
             {
                 if (account.AccountLaunchable)
                 {
-                    foreach (var server in account.Servers)
+                    foreach (var server in account.SelectedServers)
                     {
                         if (server.ServerSelected)
                         {
-                            var state = _gameSessionMap.GetGameSessionStateByServerAccount(serverName: server.ServerName, accountName: account.Name);
+                            var state = sessions.GetGameSessionStateByServerAccount(serverName: server.ServerName, accountName: account.Name);
                             if (state != ServerAccountStatusEnum.None)
                             {
                                 continue;
@@ -547,7 +519,7 @@ namespace ThwargLauncher
                                 DiscordUrl = server.DiscordUrl,
                                 EMU = server.EMU,
                                 CharacterSelected = server.ChosenCharacter,
-                                CustomLaunchPath = server.HasCustomLaunchPath ? server.CustomLaunchPath : account.CustomLaunchPath,
+                                CustomLaunchPath = LaunchItem.ResolvePath(server.CustomLaunchPath, account.CustomLaunchPath, model.ClientFileLocation),
                                 CustomPreferencePath = account.CustomPreferencePath,
                                 RodatSetting = server.RodatSetting,
                                 SecureSetting = server.SecureSetting
@@ -560,20 +532,9 @@ namespace ThwargLauncher
             return launchList;
         }
 
-        private class ProgressInfo { public int Index; public int Total; public string Message; }
-        void _worker_ProgressChanged(object sender, ProgressChangedEventArgs e)
-        {
-            ProgressInfo info = (e.UserState as ProgressInfo);
-            lblWorkerProgress.Content = string.Format(
-                "{0}% - {1}/{2} - {3}",
-                e.ProgressPercentage,
-                info.Index, info.Total,
-                info.Message
-                );
-        }
         private void UpdateAccountStatus(ServerAccountStatusEnum status, LaunchItem launchItem)
         {
-            _viewModel.UpdateAccountStatus(launchItem.ServerName, launchItem.AccountName, status);
+            Dispatcher.BeginInvoke(new Action(() => _viewModel.UpdateAccountStatus(launchItem.ServerName, launchItem.AccountName, status)));
         }
         public static void ShowErrorMessage(string msg)
         {
@@ -604,27 +565,57 @@ namespace ThwargLauncher
 
         private void ThwargLauncherMainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            // Should stop background worker, but that is not straightforward
+            if (_closing) return;
+            if (_worker.IsBusy)
+            {
+                e.Cancel = true;
+                _closeAfterLaunch = true;
+                _launchWorker.CancelForShutdown();
+                return;
+            }
+
+            if (!SaveWindow(false))
+            {
+                _closeAfterLaunch = false;
+                e.Cancel = true;
+                if (!IsVisible) Show();
+                return;
+            }
+            _closing = true;
             UnsubscribeToGameMonitorEvents();
             _timer.Enabled = false;
+        }
 
-            _viewModel.WindowClosing();
-
+        internal bool SaveWindow(bool forUpdate)
+        {
+            if (forUpdate) AppSettings.WpfWindowPlacementSetting.CaptureForUpdate(this);
+            if (!_viewModel.WindowClosing(forUpdate)) return false;
             Properties.Settings.Default.SelectedUser = lstUsername.SelectedIndex;
-
             Properties.Settings.Default.Save();
+            return true;
+        }
+
+        internal void StopForUpdate()
+        {
+            _savedForUpdate = true;
+            _closing = true;
+            UnsubscribeToGameMonitorEvents();
+            _timer.Enabled = false;
+            IsEnabled = false;
         }
 
         private void btnAddUsers_Click(object sender, RoutedEventArgs e)
         {
+            if (!_viewModel.SaveCurrentProfile()) return;
             MainWindowDisable();
-            var dlg = new AddUsers(_viewModel.KnownUserAccounts.Select(x => x.Account));
+            var dlg = new AddUsers(_viewModel.KnownUserAccounts.Select(x => x.Account), _viewModel.AccountRevision);
             dlg.ShowDialog();
             LoadUserAccounts();
             MainWindowEnable();
         }
         private void btnChooseProfile_Click(object sender, RoutedEventArgs e)
         {
+            if (!_viewModel.SaveCurrentProfile()) return;
             MainWindowDisable();
             var dlg = new ChooseProfile(_viewModel);
             var result = dlg.ShowDialog();
@@ -634,10 +625,7 @@ namespace ThwargLauncher
                 string desiredProfileName = dlg.ProfileNameChosen;
                 _viewModel.GotoSpecificProfile(desiredProfileName);
             }
-            else
-            {
-                _viewModel.LoadMostRecentProfile();
-            }
+
         }
         private void MainWindowDisable()
         {
@@ -655,7 +643,7 @@ namespace ThwargLauncher
         {
             MainWindowDisable();
 
-            var startInfo = new ProcessStartInfo("notepad", AccountParser.AccountFilePath);
+            var startInfo = new ProcessStartInfo("notepad", ClientArguments.Quote(_viewModel.AccountSourcePath));
             var notepadProcess = new Process() { StartInfo = startInfo };
             if (notepadProcess.Start())
             {
@@ -666,7 +654,8 @@ namespace ThwargLauncher
         }
         private void btnEditUsers_Click(object sender, RoutedEventArgs e)
         {
-            AccountEditorViewModel acevm = new AccountEditorViewModel(this._viewModel.KnownUserAccounts.Select(x => x.Account));
+            if (!_viewModel.SaveCurrentProfile()) return;
+            var acevm = _viewModel.CreateAccountEditor();
 
             AccountEditor dlg = new AccountEditor();
             dlg.DataContext = acevm;

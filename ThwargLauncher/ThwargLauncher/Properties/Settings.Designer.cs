@@ -127,6 +127,18 @@ namespace ThwargLauncher.Properties {
                 this["SimpleLaunch_Password"] = value;
             }
         }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("")]
+        public string SimpleLaunch_WindowsPassword {
+            get {
+                return ((string)(this["SimpleLaunch_WindowsPassword"]));
+            }
+            set {
+                this["SimpleLaunch_WindowsPassword"] = value;
+            }
+        }
         
         [global::System.Configuration.UserScopedSettingAttribute()]
         [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]

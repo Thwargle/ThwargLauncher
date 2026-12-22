@@ -36,7 +36,10 @@ namespace ThwargFilter
                     }
                 }
 
-                var persister = new LoginCommandPersister(GameRepo.Game.Account, GameRepo.Game.Server, characterName);
+                var request = LaunchControl.ActiveRequest;
+                var persister = new LoginCommandPersister(
+                    request == null ? GameRepo.Game.Account : request.AccountName,
+                    request == null ? GameRepo.Game.Server : request.ServerName, characterName);
 
                 log.WriteDebug("FilterCore_ClientDispatch: Character: '{0}'", GameRepo.Game.Character);
 
@@ -97,35 +100,19 @@ namespace ThwargFilter
             catch (Exception ex) { Debug.LogException(ex); }
         }
 
-        private string TextRemainder(string text, string prefix)
-        {
-            if (text.Length <= prefix.Length) { return string.Empty; }
-            return text.Substring(prefix.Length);
-        }
         public void FilterCore_CommandLineText(object sender, ChatParserInterceptEventArgs e)
         {
-            bool writeChanges = true;
-            bool global = false;
-            string cmdtext = e.Text;
-            if (cmdtext.Contains("/tfglobal"))
-            {
-                cmdtext = cmdtext.Replace(" /tfglobal", " /tf");
-                cmdtext = cmdtext.Replace("/tfglobal ", "/tf ");
-                cmdtext = cmdtext.Replace("/tfglobal", "/tf");
-                global = true;
-            }
-            if (cmdtext.StartsWith("/tf log "))
-            {
-                string logmsg = TextRemainder(cmdtext, "/tf log ");
-                log.WriteInfo(logmsg);
+            if (!e.Eat && TryLog(e.Text)) e.Eat = true;
+        }
 
-                e.Eat = true;
-            }
-            if (e.Eat && writeChanges)
-            {
-                var persister = new LoginCommandPersister(GameRepo.Game.Account, GameRepo.Game.Server, GameRepo.Game.Character);
-                persister.WriteQueue(_loginCmds, global);
-            }
+        internal static bool TryLog(string text)
+        {
+            const string local = "/tf log ";
+            const string global = "/tfglobal log ";
+            string prefix = text.StartsWith(global) ? global : local;
+            if (!text.StartsWith(prefix)) return false;
+            log.WriteInfo(text.Substring(prefix.Length));
+            return true;
         }
     }
 }

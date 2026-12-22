@@ -8,14 +8,17 @@ namespace ThwargLauncher
     {
         public string ServerName;
         public string AccountName;
-        public string CharacterName;
+        public volatile string CharacterName;
         public int ProcessId;
         public IntPtr WindowHwnd;
         public string WindowPlacementString;
-        public string ProcessIdKey;
+        public volatile System.Diagnostics.Process Client;
+        public DateTime StartUtc;
+        public volatile bool SuppressRelaunch;
+        public volatile bool Confirmed;
         public string ProcessStatusFilepath;
         public int UptimeSeconds = -1;
-        public ServerAccountStatusEnum Status = ServerAccountStatusEnum.None;
+        public volatile ServerAccountStatusEnum Status = ServerAccountStatusEnum.None;
         public DateTime LastGoodStatusUtc = DateTime.MinValue;
         public ThwargFilter.Channels.Channel GameChannel;
         public bool hasRestoredWindowLocation = false;
@@ -37,11 +40,6 @@ namespace ThwargLauncher
                 }
             }
             return false;
-        }
-        public void StopSessionWatcher()
-        {
-            var writer = new ThwargFilter.Channels.ChannelWriter();
-            writer.StopWatcher(this.GameChannel);
         }
         public string Description
         {

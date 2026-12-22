@@ -84,6 +84,7 @@ namespace ThwargFilter
                 return;
             }
 
+            LaunchControl.ActiveRequest = launchInfo;
             if (!IsValidCharacterName(launchInfo.CharacterName))
             {
                 try
@@ -114,10 +115,7 @@ namespace ThwargFilter
 
             string contents = JsonConvert.SerializeObject(solodict, Formatting.Indented);
             string path = FileLocations.GetCharacterFilePath(ServerName: launchInfo.ServerName, AccountName: launchInfo.AccountName);
-            using (var file = new StreamWriter(path, append: false))
-            {
-                file.Write(contents);
-            }
+            AtomicFile.Write(path, contents);
         }
 
         private static bool IsValidCharacterName(string characterName)
@@ -145,12 +143,19 @@ namespace ThwargFilter
             CharacterBook charMgr = new CharacterBook();
             foreach (string filepath in EnumerateCharacterFilepaths())
             {
-                using (var file = new StreamReader(filepath))
+                try
                 {
-                    string contents = file.ReadToEnd();
-                    // to avoid json vulnerability, do not use TypeNameHandling.All
-                    var data = JsonConvert.DeserializeObject<Dictionary<string, ServerCharacterListByAccount>>(contents);
+                    var data = JsonConvert.DeserializeObject<Dictionary<string, ServerCharacterListByAccount>>(
+                        File.ReadAllText(filepath));
+                    if (data == null) continue;
+                    foreach (var row in data.Values)
+                        if (row == null || row.CharacterList == null || row.CharacterList.Exists(c => c == null))
+                            throw new InvalidDataException("Invalid character list");
                     charMgr.AppendCharacters(data);
+                }
+                catch (Exception exc)
+                {
+                    log.WriteError("Skipping unreadable character cache '{0}': {1}", filepath, exc.Message);
                 }
             }
             return charMgr;
@@ -161,7 +166,7 @@ namespace ThwargFilter
             string xpath = FileLocations.GetCharacterFilePath(ServerName: GameRepo.Game.Server, AccountName: GameRepo.Game.Account);
             string chardir = System.IO.Path.GetDirectoryName(xpath);
             FileLocations.EnsureFolderExists(chardir);
-            foreach (string charfilename in Directory.GetFiles(chardir))
+            foreach (string charfilename in Directory.GetFiles(chardir, "*.txt"))
             {
                 string path = Path.Combine(chardir, charfilename);
                 filepaths.Add(path);

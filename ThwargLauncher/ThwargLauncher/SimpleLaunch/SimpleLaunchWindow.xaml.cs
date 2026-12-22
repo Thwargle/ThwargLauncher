@@ -29,7 +29,7 @@ namespace ThwargLauncher
             _viewModel = viewModel;
             this.DataContext = _viewModel;
             _viewModel.CloseAction = new Action(() => this.Close());
-            ThwargLauncher.AppSettings.WpfWindowPlacementSetting.Persist(this);
+            AppSettings.WpfWindowPlacementSetting.Persist(this, alreadySaved: () => _savedForUpdate);
         }
 
         private void btnLaunch_Click(object sender, RoutedEventArgs e)
@@ -66,7 +66,7 @@ namespace ThwargLauncher
 
         private bool IsValidUserName(string text)
         {
-            if (text.Contains("!") ||
+            if (string.IsNullOrWhiteSpace(text) || text.Contains("!") ||
                 text.Contains("@") ||
                 text.Contains("#") ||
                 text.Contains("$") ||
@@ -96,18 +96,32 @@ namespace ThwargLauncher
 
         private bool IsValidPassword(string name, string password)
         {
-            if (password.Contains(" "))
+            if (!ClientArguments.CanRepresent(password))
             {
-                var msg = string.Format("Password for account '{0}' may not contain a space.", name);
+                var msg = string.Format("Password for account '{0}' cannot contain double quotes or line breaks.", name);
                 MessageBox.Show(msg, "Invalid password.");
                 return false;
             }
             return true;
         }
 
+        private bool _savedForUpdate;
+
+        internal void SaveForUpdate()
+        {
+            AppSettings.WpfWindowPlacementSetting.CaptureForUpdate(this);
+            _viewModel.SaveToSettings(true);
+        }
+
+        internal void CloseAfterSave()
+        {
+            _savedForUpdate = true;
+            Close();
+        }
+
         private void ThwargLauncherSimpleLaunchWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            _viewModel.SaveToSettings();
+            if (!_savedForUpdate) _viewModel.SaveToSettings();
         }
 
         private void txtLauncherLocation_MouseDoubleClick(object sender, MouseButtonEventArgs e)

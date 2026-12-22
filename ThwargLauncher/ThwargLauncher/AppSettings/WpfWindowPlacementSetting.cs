@@ -9,7 +9,7 @@ namespace ThwargLauncher.AppSettings
 {
     class WpfWindowPlacementSetting
     {
-        public static void Persist(Window window, string key=null)
+        public static void Persist(Window window, string key=null, Func<bool> alreadySaved = null)
         {
             if (string.IsNullOrEmpty(key))
             {
@@ -19,7 +19,10 @@ namespace ThwargLauncher.AppSettings
             }
             var settings = PersistenceHelper.SettingsFactory.Get();
             window.SourceInitialized += (sender, e) => { LoadPlacement(settings, window, key); };
-            window.Closing += (sender, e) => { SavePlacement(settings, window, key); };
+            window.Closing += (sender, e) =>
+            {
+                if (alreadySaved == null || !alreadySaved()) SavePlacement(settings, window, key);
+            };
         }
         static void LoadPlacement(PersistenceHelper.ISettings settings, Window window, string key)
         {
@@ -35,6 +38,13 @@ namespace ThwargLauncher.AppSettings
         {
             return (System.Windows.Input.Keyboard.Modifiers & System.Windows.Input.ModifierKeys.Shift) == System.Windows.Input.ModifierKeys.Shift;
         }
+        // Capture both views into the settings transaction before update shutdown.
+        internal static void CaptureForUpdate(Window window)
+        {
+            if (!IsShiftDown())
+                PersistenceHelper.SettingsFactory.Get().SetString(window.GetType().Name + "Placement", window.GetPlacement());
+        }
+
         static void SavePlacement(PersistenceHelper.ISettings settings, Window window, string key)
         {
             if (!IsShiftDown())

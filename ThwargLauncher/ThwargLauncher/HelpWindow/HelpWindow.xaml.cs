@@ -23,6 +23,7 @@ namespace ThwargLauncher
             InitializeComponent();
             _viewModel = viewModel;
             chkShowStartup.IsChecked = TryGetShowHelpAtStart();
+            chkUpdates.IsChecked = !Properties.Settings.Default.SkipAutoUpdate;
             var assemblyName = System.Reflection.Assembly.GetExecutingAssembly().GetName();
             var version = assemblyName.Version;
             var assemblyTitle = assemblyName.Name;
@@ -56,18 +57,7 @@ namespace ThwargLauncher
         }
         private void btnUpdate_Click(object sender, RoutedEventArgs e)
         {
-            // run the updater application if it is where we expect it to be (installation root)
-            if (System.IO.File.Exists("updater.exe"))
-            {
-                int exitCode;
-                ProcessStartInfo info = new ProcessStartInfo();
-                info.FileName = "updater.exe";
-                using (Process proc = Process.Start(info))
-                {
-                    proc.WaitForExit();
-                    exitCode = proc.ExitCode;
-                }
-            }
+            UpdateWindow.Check(true);
         }
         private void btnOK_Click(object sender, RoutedEventArgs e)
         {
@@ -94,6 +84,7 @@ namespace ThwargLauncher
                 _diagnosticsWindow.Close();
                 _diagnosticsWindow = null;
             }
+            Properties.Settings.Default.SkipAutoUpdate = chkUpdates.IsChecked != true;
             Properties.Settings.Default.ShowHelpAtStart = chkShowStartup.IsChecked.Value;
             Properties.Settings.Default.Save();
         }

@@ -37,6 +37,7 @@
     <DebugType>pdbonly</DebugType>
     <Optimize>true</Optimize>
     <OutputPath>bin\Release\</OutputPath>
+    <PlatformTarget>x86</PlatformTarget>
     <DefineConstants>TRACE</DefineConstants>
     <ErrorReport>prompt</ErrorReport>
     <WarningLevel>4</WarningLevel>
@@ -66,6 +67,8 @@
     <Compile Include="AutoRetryLogin.cs" />
     <Compile Include="Channels\Channel.cs" />
     <Compile Include="Channels\ChannelWriter.cs" />
+    <Compile Include="..\ReleaseVersion.cs"><Link>ReleaseVersion.cs</Link></Compile>
+    <Compile Include="AtomicFile.cs" />
     <Compile Include="Channels\CommandWriter.cs" />
     <Compile Include="Channels\Command.cs" />
     <Compile Include="Character.cs" />
@@ -110,18 +113,11 @@
     <Compile Include="ThwargInventory.cs" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="app.config">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <SubType>Designer</SubType>
-    </None>
+    <None Include="app.config" />
     <None Include="packages.config" />
   </ItemGroup>
   <ItemGroup />
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
-  <PropertyGroup>
-    <PostBuildEvent>xcopy /y "$(ProjectDir)\bin\debug\*.dll" "$(SolutionDir)..\ThwargLauncher\ThwargLauncher\bin\Debug"
-xcopy /y "$(ProjectDir)\bin\debug\*.dll.config" "$(SolutionDir)..\ThwargLauncher\ThwargLauncher\bin\Debug"</PostBuildEvent>
-  </PropertyGroup>
   <!-- To modify your build process, add your task inside one of the targets below and uncomment it. 
        Other similar extension points exist, see Microsoft.Common.targets.
   <Target Name="BeforeBuild">

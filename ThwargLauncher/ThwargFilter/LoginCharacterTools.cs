@@ -10,6 +10,7 @@ namespace ThwargFilter
         private string zonename;
         int characterSlots;
         private bool written;
+        private DateTime _requestDeadline = DateTime.UtcNow.AddSeconds(45);
         private string characterName = null;
 
         public List<Character> characters = null;
@@ -57,12 +58,13 @@ namespace ThwargFilter
                 {
                     CharacterBook.WriteCharacters(ServerName: GameRepo.Game.Server, zonename: zonename, characters: characters);
                     Heartbeat.LaunchHeartbeat();
-                    written = true;
+                    written = LaunchControl.ActiveRequest != null || DateTime.UtcNow >= _requestDeadline;
                 }
             }
             if (CoreManager.Current.CharacterFilter.Name != characterName)
             {
                 GameRepo.Game.SetCharacter(CoreManager.Current.CharacterFilter.Name);
+                Heartbeat.RecordCharacterName(CoreManager.Current.CharacterFilter.Name);
                 characterName = CoreManager.Current.CharacterFilter.Name;
             }
         }

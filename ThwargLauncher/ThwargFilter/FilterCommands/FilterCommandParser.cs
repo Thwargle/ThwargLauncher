@@ -139,7 +139,8 @@ namespace ThwargFilter
                 {
                     string prefix = "/tf " + cmdEntry.Command;
                     string commandString;
-                    if (IsCommandPrefix(e.Text, prefix, out commandString))
+                    if ((prefix.EndsWith(" ") || e.Text == prefix || e.Text.StartsWith(prefix + " ")) &&
+                        IsCommandPrefix(e.Text, prefix, out commandString))
                     {
                         cmdEntry.CommandHandler(commandString);
                         e.Eat = true;
@@ -234,12 +235,14 @@ namespace ThwargFilter
         }
         private void AddLoginCmdCommandHandler(string command)
         {
-            Heartbeat.SendCommand(CMD_AddLoginCmd + command);
+            if (command.Trim().Length == 0) return;
+            Heartbeat.SendCommand(CMD_AddLoginCmd + " " + command.TrimStart());
             Heartbeat.SendAndReceiveImmediately();
         }
         private void AddLoginCmdGlobalCommandHandler(string command)
         {
-            Heartbeat.SendCommand(CMD_AddLoginCmdGlobal + command);
+            if (command.Trim().Length == 0) return;
+            Heartbeat.SendCommand(CMD_AddLoginCmdGlobal + " " + command.TrimStart());
             Heartbeat.SendAndReceiveImmediately();
         }
         private void DisableWindowPositionCommandHandler(string command)

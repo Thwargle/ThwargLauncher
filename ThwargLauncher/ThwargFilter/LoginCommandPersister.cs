@@ -48,7 +48,7 @@ namespace ThwargFilter
         internal void WriteQueue(LoginCommands loginCommands, bool global)
         {
             string filepath = GetFilepath(global);
-            using (var file = new StreamWriter(filepath, append: false))
+            using (var file = new StringWriter())
             {
                 file.WriteLine("WaitMilliseconds:{0}", loginCommands.GetInternalWaitValue());
                 file.WriteLine("CommandCount:{0}", loginCommands.Commands.Count);
@@ -58,6 +58,7 @@ namespace ThwargFilter
                     file.WriteLine("Command{0}:{1}", i, cmd);
                     ++i;
                 }
+                AtomicFile.Write(filepath, file.ToString(), backup: true);
             }
         }
         internal LoginCommands ReadAndCombineQueues()
@@ -113,7 +114,8 @@ namespace ThwargFilter
             }
             else
             {
-                count = settings.Count;
+                count = 0;
+                while (settings.ContainsKey("Command" + count)) ++count;
             }
             for (int i = 0; i < count; ++i)
             {
@@ -163,12 +165,14 @@ namespace ThwargFilter
         {
             var persister = new LoginCommandPersister();
             var cmds = ParseCommandsFromText(text);
+            cmds.WaitMillisencds = waitTimeMs;
             persister.WriteQueue(cmds, global: true);
         }
         public static void SetLoginCommands(string accountName, string serverName, string characterName, string text, int waitTimeMs)
         {
             var persister = new LoginCommandPersister(accountName: accountName, serverName: serverName, characterName: characterName);
             var cmds = ParseCommandsFromText(text);
+            cmds.WaitMillisencds = waitTimeMs;
             persister.WriteQueue(cmds, global: false);
         }
         private static LoginCommands ParseCommandsFromText(string text)
@@ -182,7 +186,7 @@ namespace ThwargFilter
         }
         private static string[] SplitLines(string text)
         {
-            var stringSeps = new string[] { "\r\n" };
+            var stringSeps = new string[] { "\r\n", "\n", "\r" };
             var lines = text.Split(stringSeps, StringSplitOptions.RemoveEmptyEntries);
             return lines;
         }

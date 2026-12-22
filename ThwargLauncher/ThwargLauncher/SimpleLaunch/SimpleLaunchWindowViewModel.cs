@@ -73,9 +73,9 @@ namespace ThwargLauncher
                     PerformBrowseServers
                 );
 
-            PopulateAccountList();
-
             LoadFromSettings();
+            _accountManager.AccountsReloaded += RefreshAccounts;
+            RefreshAccounts();
 
             if (_servers.Count == 0)
             {
@@ -116,28 +116,51 @@ namespace ThwargLauncher
                 UseDecal = Properties.Settings.Default.InjectDecal;
                 ShowPassword = Properties.Settings.Default.ShowPassword;
                 AccountName = Properties.Settings.Default.SimpleLaunch_Username;
-                Password = Properties.Settings.Default.SimpleLaunch_Password;
+                var protectedValue = Properties.Settings.Default.SimpleLaunch_WindowsPassword;
+                Password = string.IsNullOrEmpty(protectedValue)
+                    ? Properties.Settings.Default.SimpleLaunch_Password : SavedPassword.Unprotect(protectedValue);
+                RememberPassword = !string.IsNullOrEmpty(Password);
                 initialServer = _servers.FirstOrDefault(
                     x => x.GetHashCode() == Properties.Settings.Default.SimpleLaunch_ServerHashCode);
             }
-            catch
+            catch (Exception ex)
             {
+                _passwordLoadFailed = true;
+                Password = "";
+                MainWindow.ShowErrorMessage("Unable to read the saved login. The previous password will be preserved. " + ex.Message);
             }
             SelectedServer = initialServer;
         }
-        public void SaveToSettings()
+        public void SaveToSettings(bool forUpdate = false)
         {
             Properties.Settings.Default.InjectDecal = UseDecal;
             Properties.Settings.Default.ShowPassword = ShowPassword;
-            Properties.Settings.Default.SimpleLaunch_Username = AccountName;
-            Properties.Settings.Default.SimpleLaunch_Password = Password;
-            Properties.Settings.Default.SimpleLaunch_ServerHashCode = (SelectedServer != null ? SelectedServer.GetHashCode() : 0);
+            try { StoreLogin(Properties.Settings.Default); }
+            catch (System.Security.Cryptography.CryptographicException) when (!forUpdate)
+            {
+                MainWindow.ShowErrorMessage("Windows could not protect the password. The previous login was preserved.");
+            }
+            Properties.Settings.Default.SimpleLaunch_ServerHashCode = SelectedServer != null ? SelectedServer.GetHashCode() : 0;
             Properties.Settings.Default.Save();
         }
+
+        internal void StoreLogin(Properties.Settings settings)
+        {
+            if (_passwordLoadFailed && !RememberPassword) return;
+            string protectedValue = RememberPassword && !string.IsNullOrEmpty(Password)
+                ? SavedPassword.Protect(Password) : "";
+            settings.SimpleLaunch_Username = AccountName;
+            settings.SimpleLaunch_WindowsPassword = protectedValue;
+            settings.SimpleLaunch_Password = "";
+            _passwordLoadFailed = false;
+        }
+
         private readonly ObservableCollection<SimpleServerItem> _servers;
         public ObservableCollection<SimpleServerItem> Servers { get { return _servers; } }
         public SimpleServerItem SelectedServer { get; set; }
         public string AccountName { get; set; }
+        private bool _passwordLoadFailed;
+        public bool RememberPassword { get; set; }
         public string Password { get; set; }
         public bool UseDecal { get; set; }
         private bool _showPassword;
@@ -170,14 +193,19 @@ namespace ThwargLauncher
         public event PropertyChangedEventHandler PropertyChanged;
         public void PerformSimpleLaunch()
         {
-            string path = Properties.Settings.Default.ACLocation; // "c:\\Turbine\\Asheron's Call\\acclient.exe";
+            if (!_accountManager.AccountsLoaded)
+            {
+                _accountManager.ReportLoadProblem("Reload the accounts before launching.");
+                return;
+            }
+            string path = Properties.Settings.Default.ACLocation;
             LaunchSimpleGame(path, SelectedServer.ServerItem, AccountName, Password);
         }
         private void LaunchSimpleGame(string path, ServerModel server, string account, string pwd)
         {
             SaveToSettings();
             var launchItem = new LaunchItem();
-            launchItem.CustomLaunchPath = path;
+            launchItem.CustomLaunchPath = LaunchItem.ResolvePath(server.CustomLaunchPath, null, path);
             launchItem.ServerName = server.ServerName;
             launchItem.AccountName = account;
             launchItem.Password = pwd;
@@ -236,15 +264,41 @@ namespace ThwargLauncher
             var result = dlg.ShowDialog();
             ServerManager.SaveServerListToDisk();
         }
-        private void PopulateAccountList()
+        public void RefreshAccounts()
         {
-            var allUserAccounts = _accountManager.UserAccounts;
-            foreach (UserAccount ua in allUserAccounts)
+            // A remembered or typed login may use the same name on a different
+            // realm. Only follow an explicit, unedited list selection.
+            bool fromList = _chosenAccountName != null && _chosenAccountName == AccountName && _chosenPassword == Password;
+            string previousName = fromList ? AccountName : null;
+            _chosenAccountName = _chosenPassword = null;
+            SelectedAccount = null;
+            foreach (var old in _userAccountViewModels) old.Detach();
+            _userAccountViewModels.Clear();
+            foreach (var account in _accountManager.UserAccounts)
+                _userAccountViewModels.Add(new UserAcctViewModel(account));
+
+            if (!_accountManager.AccountsLoaded ||
+                (!_accountManager.CanEditAccounts && !_userAccountViewModels.Any(a => a.AccountName == AccountName)))
             {
-                UserAcctViewModel avm = new UserAcctViewModel(ua);
-                _userAccountViewModels.Add(avm);
+                AccountName = Password = "";
+                RememberPassword = false;
+                _passwordLoadFailed = true;
+                OnPropertyChanged("AccountName");
+                OnPropertyChanged("Password");
+                OnPropertyChanged("RememberPassword");
+                OnPropertyChanged("SelectedAccount");
+                return;
             }
+            if (previousName == null) return;
+            SelectedAccount = _userAccountViewModels.FirstOrDefault(a => a.AccountName == previousName);
+            _chosenAccountName = SelectedAccount?.AccountName;
+            AccountName = _chosenAccountName ?? "";
+            _chosenPassword = Password = SelectedAccount?.Password ?? "";
+            OnPropertyChanged("AccountName");
+            OnPropertyChanged("Password");
+            OnPropertyChanged("SelectedAccount");
         }
+
         public ObservableCollection<UserAcctViewModel> AccountList
         {
             get
@@ -265,15 +319,17 @@ namespace ThwargLauncher
                 return ChooseAccountCommand;
             }
         }
+        private string _chosenAccountName;
+        private string _chosenPassword;
         public UserAcctViewModel SelectedAccount { get; set; }
         private void PerformChooseAccount()
         {
             var uavm = SelectedAccount;
             if (uavm != null)
             {
-                AccountName = uavm.AccountName;
+                _chosenAccountName = AccountName = uavm.AccountName;
                 OnPropertyChanged("AccountName");
-                Password = uavm.Password;
+                _chosenPassword = Password = uavm.Password;
                 OnPropertyChanged("Password");
             }
         }

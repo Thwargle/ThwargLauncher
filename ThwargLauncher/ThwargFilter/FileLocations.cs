@@ -75,7 +75,7 @@ namespace ThwargFilter
 
         }
         // Called only from filter
-        internal static string GetGameHeartbeatFilepath(int processId)
+        public static string GetGameHeartbeatFilepath(int processId)
         {
             string filename = string.Format("game_{0}.txt", processId);
             string filepath = System.IO.Path.Combine(FileLocations.GetRunningFolder(), filename);
@@ -117,14 +117,7 @@ namespace ThwargFilter
                 return Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             }
         }
-        public static string AppFolder
-        {
-            get
-            {
-                string folderpath = System.IO.Path.Combine(AppBaseFolder, "ThwargLauncher");
-                return folderpath;
-            }
-        }
+        public static string AppFolder { get; internal set; } = Path.Combine(AppBaseFolder, "ThwargLauncher");
         public static string OldAppFolder
         {
             get

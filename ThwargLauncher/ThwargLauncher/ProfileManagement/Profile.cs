@@ -31,6 +31,8 @@ namespace ThwargLauncher
             public List<CharacterSetting> CharacterSettings;
             public List<AccountState> AccountStates;
         }
+        // Snapshot for optimistic concurrency. Only ProfileData is serialized.
+        internal string SavedContents { get; set; }
         private const string CurrentVersion = "VER-3.0";
         private readonly Dictionary<string, AccountState> _accountStates = new Dictionary<string, AccountState>();
         private ProfileData _profileData = new ProfileData();
@@ -83,14 +85,16 @@ namespace ThwargLauncher
         public CharacterSetting RetrieveCharacterSetting(string accountName, string serverName)
         {
             string key = GetCharacterKey(accountName: accountName, serverName: serverName);
-            if (_characterSettings.ContainsKey(key))
-            {
-                return _characterSettings[key];
-            }
-            else
-            {
-                return null;
-            }
+            CharacterSetting exact;
+            if (_characterSettings.TryGetValue(key, out exact)) return exact;
+
+            // Account names remain exact. Accept alternate server capitalization
+            // only when both the local server and this profile match uniquely.
+            var matches = _characterSettings.Values.Where(c => c.AccountName == accountName &&
+                string.Equals(c.ServerName, serverName, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+            if (matches.Count != 1 || ServerManager.ServerList.Count(s =>
+                string.Equals(s.ServerName, serverName, StringComparison.OrdinalIgnoreCase)) != 1) return null;
+            return matches[0];
         }
 
         public override string ToString()
@@ -105,6 +109,22 @@ namespace ThwargLauncher
         {
             return GetCharacterKey(accountName: charSetting.AccountName, serverName: charSetting.ServerName);
         }
+        internal void RenameAccounts(IDictionary<string, string> changes)
+        {
+            // Move the original keys as a group so swaps and servers that are
+            // temporarily unavailable retain the right character settings.
+            var characters = _characterSettings.Values.Where(c => c.AccountName != null && changes.ContainsKey(c.AccountName)).ToList();
+            foreach (var name in changes.Keys) _accountStates.Remove(name);
+            var replaced = new HashSet<string>(changes.Keys.Concat(changes.Values));
+            foreach (var key in _characterSettings.Where(p => replaced.Contains(p.Value.AccountName)).Select(p => p.Key).ToList())
+                _characterSettings.Remove(key);
+            foreach (var character in characters)
+            {
+                character.AccountName = changes[character.AccountName];
+                StoreCharacterSetting(character);
+            }
+        }
+
         public void StoreAccountState(string accountName, bool active)
         {
             string key = accountName;

@@ -13,7 +13,7 @@ namespace ThwargLauncher
             _mainWindowViewModel = mwvm;
             foreach (var profile in profiles)
             {
-                var profileModel = new ProfileChoiceViewModel(profile);
+                var profileModel = new ProfileChoiceViewModel(profile, mwvm.ProfileMetadataChanged);
                 _profileModels.Add(profileModel);
             }
             _profileModels.CollectionChanged += ProfileModelsCollectionChanged;

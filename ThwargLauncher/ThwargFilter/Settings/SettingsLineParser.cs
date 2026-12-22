@@ -111,7 +111,9 @@ namespace GenericSettingsFile
                 {
                     // jump to before quote
                     oldPos += 1;
-                    pos = paramString.IndexOf('\'', oldPos);
+                    // Legacy writers did not escape apostrophes in the final command field.
+                    pos = name == "CommandString"
+                        ? paramString.LastIndexOf('\'') : paramString.IndexOf('\'', oldPos);
                     items.Add(name, paramString.Substring(oldPos, pos - oldPos));
                 }
                 else

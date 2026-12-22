@@ -18,7 +18,12 @@ namespace ReserveWebServiceAddress
                 }
                 else if (arg.StartsWith("port:", StringComparison.CurrentCultureIgnoreCase))
                 {
-                    accountName = arg.Substring("port:".Length);
+                    if (!uint.TryParse(arg.Substring("port:".Length), out port) || port == 0 || port > 65535)
+                    {
+                        Console.Error.WriteLine("Port must be between 1 and 65535.");
+                        Environment.ExitCode = 1;
+                        return;
+                    }
                 }
                 else
                 {

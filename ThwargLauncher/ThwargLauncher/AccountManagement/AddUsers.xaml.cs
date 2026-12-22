@@ -19,8 +19,10 @@ namespace ThwargLauncher
     {
         private List<UserAccount> _userAccounts;
         private List<UserAccount> _accountsToAdd = new List<UserAccount>();
-        public AddUsers(IEnumerable<UserAccount> userAccounts)
+        private readonly string _revision;
+        public AddUsers(IEnumerable<UserAccount> userAccounts, string revision = null)
         {
+            _revision = revision ?? AccountParser.CurrentRevision();
             _userAccounts = userAccounts.ToList();
             InitializeComponent();
             txtUser1.Focus();
@@ -50,16 +52,18 @@ namespace ThwargLauncher
                 return;
             }
             
-            foreach (var acct in _accountsToAdd)
+            try
             {
-                _userAccounts.Add(acct);
+                if (_accountsToAdd.Count > 0)
+                    new AccountParser().WriteAccountsIfUnchanged(_userAccounts.Concat(_accountsToAdd), _revision);
+                Close();
             }
-            AccountParser parser = new AccountParser();
-            parser.WriteAccounts(_userAccounts);
-
-            Close();
+            catch (Exception ex)
+            {
+                MainWindow.ShowErrorMessage("Could not save accounts: " + ex.Message);
+            }
         }
-        private bool ValidateAndAddUser(TextBox usernameBox, TextBox passwordBox)
+        private bool ValidateAndAddUser(TextBox usernameBox, PasswordBox passwordBox)
         {
             if (string.IsNullOrWhiteSpace(usernameBox.Text))
             {
@@ -72,14 +76,14 @@ namespace ThwargLauncher
                 return false;
 
             }
-            if (!IsValidPassword(usernameBox.Text, passwordBox.Text))
+            if (!IsValidPassword(usernameBox.Text, passwordBox.Password))
             {
                 passwordBox.Focus();
                 return false;
 
             }
             
-            if (!AddUserAccount(usernameBox.Text, passwordBox.Text))
+            if (!AddUserAccount(usernameBox.Text, passwordBox.Password))
             {
                 usernameBox.Focus();
                 return false;
@@ -120,9 +124,9 @@ namespace ThwargLauncher
 
         private bool IsValidPassword(string name, string password)
         {
-            if (String.IsNullOrWhiteSpace(password) || password.Contains(" "))
+            if (string.IsNullOrEmpty(password) || !ClientArguments.CanRepresent(password))
             {
-                var msg = string.Format("Password for account '{0}' may not contain a space.", name);
+                var msg = string.Format("Password for account '{0}' must be nonempty and cannot contain double quotes or line breaks.", name);
                 MessageBox.Show(msg, "Invalid password.");
                 return false;
             }
@@ -131,7 +135,7 @@ namespace ThwargLauncher
 
         private bool AddUserAccount(string name, string password)
         {
-            var newacct = new UserAccount(name, password);
+            var newacct = new UserAccount(name, password) { ProtectPassword = ProtectNew.IsChecked == true };
             if (_userAccounts.Contains(newacct, new UserAcctComparer())
                 || _accountsToAdd.Contains(newacct, new UserAcctComparer()))
             {

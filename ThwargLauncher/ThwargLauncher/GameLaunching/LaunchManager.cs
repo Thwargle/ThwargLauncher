@@ -1,5 +1,5 @@
 ﻿using System;
-using System.Collections.Generic;
+using System.Diagnostics;
 using System.ComponentModel;
 using System.IO;
 using System.Text.RegularExpressions;
@@ -27,16 +27,16 @@ namespace ThwargLauncher
 
         private string _launcherLocation;
         private LaunchItem _launchItem;
-        private Dictionary<string, DateTime> _accountLaunchTimes;
+        private readonly Action<Process> _processStarted;
 
-        public LaunchManager(string launcherLocation, LaunchItem launchItem, Dictionary<string, DateTime> accountLaunchTimes)
+        public LaunchManager(string launcherLocation, LaunchItem launchItem, Action<Process> processStarted)
         {
             _launcherLocation = launcherLocation;
             _launchItem = launchItem;
-            _accountLaunchTimes = accountLaunchTimes;
+            _processStarted = processStarted;
 
         }
-        public LaunchManagerResult LaunchGameHandlingDelaysAndTitles(BackgroundWorker worker)
+        public LaunchManagerResult LaunchGameHandlingDelaysAndTitles(BackgroundWorker worker, Func<bool> killOnCancel)
         {
             var result = new LaunchManagerResult();
             if (worker.CancellationPending)
@@ -47,31 +47,18 @@ namespace ThwargLauncher
             GameLaunchResult gameLaunchResult = null;
 
             ReportStatus(GameStatusNotice.CreateWaiting("Launching"), _launchItem);
-            _accountLaunchTimes[_launchItem.AccountName] = DateTime.UtcNow;
 
             var launcher = new GameLauncher();
+            launcher.ProcessStarted += _processStarted;
             launcher.ReportGameStatusEvent += (o) => { ReportStatus(o, _launchItem); };
             launcher.StopLaunchEvent += (o, eventArgs) => { return worker.CancellationPending; };
             try
             {
                 var finder = new ThwargUtils.WindowFinder();
                 string launcherPath = GetLaunchItemLauncherLocation(_launchItem);
-                OverridePreferenceFile(_launchItem.CustomPreferencePath);
-                gameLaunchResult = launcher.LaunchGameClient(
-                    launcherPath,
-                    _launchItem.ServerName,
-                    accountName: _launchItem.AccountName,
-                    password: _launchItem.Password,
-                    ipAddress: _launchItem.IpAndPort,
-                    gameApiUrl: _launchItem.GameApiUrl,
-                    loginServerUrl: _launchItem.LoginServerUrl,
-                    discordurl: _launchItem.DiscordUrl,
-                    emu: _launchItem.EMU,
-                    desiredCharacter: _launchItem.CharacterSelected,
-                    rodatSetting: _launchItem.RodatSetting,
-                    secureSetting: _launchItem.SecureSetting,
-                    simpleLaunch: _launchItem.IsSimpleLaunch
-                    );
+                gameLaunchResult = WithPreferences(Configuration.UserPreferencesFile, _launchItem.CustomPreferencePath,
+                    () => launcher.LaunchGameClient(launcherPath, _launchItem, killOnCancel),
+                    () => worker.CancellationPending);
                 if (!gameLaunchResult.Success)
                 {
                     return result;
@@ -95,6 +82,10 @@ namespace ThwargLauncher
                         Logger.WriteDebug("Unable to find hwnd");
                     }
                 }
+            }
+            catch (OperationCanceledException) when (worker.CancellationPending)
+            {
+                return result;
             }
             catch (Exception exc)
             {
@@ -122,28 +113,132 @@ namespace ThwargLauncher
                 return null;
             }
         }
-        private void OverridePreferenceFile(string customPreferencePath)
+        // LaunchWorker drains custom launches in this process. Share a file handle
+        // across ordinary launches, but exclude all other launches during a swap.
+        private static FileStream LockPreferences(string target, bool exclusive, Func<bool> cancelled)
         {
-            // Non-customizing launches need to restore active copy from base
-            if (string.IsNullOrEmpty(customPreferencePath))
+            var wait = Stopwatch.StartNew();
+            while (true)
             {
-                if (File.Exists(Configuration.UserPreferencesBaseFile))
+                if (cancelled != null && cancelled()) throw new OperationCanceledException();
+                try
                 {
-                    File.Copy(Configuration.UserPreferencesBaseFile, Configuration.UserPreferencesFile, overwrite: true);
+                    return File.Open(target + ".launch.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                        exclusive ? FileShare.None : FileShare.ReadWrite);
                 }
-                return;
+                catch (IOException ex) when ((ex.HResult & 0xffff) == 32 && wait.Elapsed < TimeSpan.FromMinutes(2))
+                {
+                    System.Threading.Thread.Sleep(100);
+                }
             }
-            // customizing launches:
-            if (!File.Exists(customPreferencePath)) { return; }
-            // Backup actual file first
+        }
 
-            if (!File.Exists(Configuration.UserPreferencesBaseFile))
+        internal static T WithPreferences<T>(string target, string custom, Func<T> launch, Func<bool> cancelled = null)
+        {
+            target = Path.GetFullPath(target);
+            string folder = Path.GetDirectoryName(target);
+            Directory.CreateDirectory(folder);
+            var baseline = Path.Combine(folder, Path.GetFileName(Configuration.UserPreferencesBaseFile));
+            string previous = target + ".pre-upgrade";
+            bool useCustom = !string.IsNullOrEmpty(custom) &&
+                !string.Equals(target, Path.GetFullPath(custom), StringComparison.OrdinalIgnoreCase);
+            if (!useCustom)
             {
-                File.Copy(Configuration.UserPreferencesFile, Configuration.UserPreferencesBaseFile, overwrite: false);
-                if (!File.Exists(Configuration.UserPreferencesBaseFile)) { return; }
+                using (LockPreferences(target, false, cancelled))
+                {
+                    // Check after acquiring the lock. A custom launch we waited
+                    // for may have failed to restore its original.
+                    if (!File.Exists(target + OriginalSuffix) && !File.Exists(target + AbsentSuffix) &&
+                        (!File.Exists(baseline) || File.Exists(previous))) return launch();
+                }
             }
-            // Now overwrite
-            File.Copy(customPreferencePath, Configuration.UserPreferencesFile, overwrite: true);
+            using (LockPreferences(target, true, cancelled))
+            {
+                RestorePreferences(target, recovering: true);
+                if (File.Exists(baseline) && !File.Exists(previous))
+                {
+                    // 7.4 left the last custom INI in place. Keep that file as both
+                    // a recovery copy and the marker that the base was applied once.
+                    string copy = target + "." + Guid.NewGuid().ToString("N");
+                    try
+                    {
+                        File.Copy(baseline, copy);
+                        File.SetAttributes(copy, FileAttributes.Normal);
+                        if (File.Exists(target)) File.Replace(copy, target, previous);
+                        else
+                        {
+                            File.Move(copy, target);
+                            File.Copy(target, previous);
+                        }
+                    }
+                    finally { if (File.Exists(copy)) File.Delete(copy); }
+                }
+                return useCustom ? LaunchWithOverride(target, custom, launch) : launch();
+            }
+        }
+
+        // Fixed sibling files make an interrupted swap recoverable across processes.
+        private const string OriginalSuffix = ".thwarg-original";
+        private const string AbsentSuffix = ".thwarg-absent";
+
+        private static void RestorePreferences(string target, bool recovering)
+        {
+            string original = target + OriginalSuffix;
+            string absent = target + AbsentSuffix;
+            // Keep any edits made after the original restore failed.
+            string displaced = recovering ? target + ".interrupted-" + Guid.NewGuid().ToString("N") : null;
+            for (int attempt = 0; ; ++attempt)
+            {
+                try
+                {
+                    if (File.Exists(original))
+                    {
+                        if (File.Exists(target)) File.Replace(original, target, displaced);
+                        else File.Move(original, target);
+                    }
+                    else if (File.Exists(absent))
+                    {
+                        if (recovering && File.Exists(target)) File.Move(target, displaced);
+                        else File.Delete(target);
+                        File.Delete(absent);
+                    }
+                    return;
+                }
+                catch (IOException ex)
+                {
+                    if (attempt >= 10)
+                        throw new IOException("Could not restore game preferences. Close any programs using " +
+                            target + " and retry the launch. The launcher will retry restoration first.", ex);
+                    System.Threading.Thread.Sleep(50);
+                }
+            }
+        }
+
+        private static T LaunchWithOverride<T>(string target, string custom, Func<T> launch)
+        {
+            string temporary = target + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.Copy(custom, temporary);
+                File.SetAttributes(temporary, FileAttributes.Normal);
+                if (File.Exists(target)) File.Replace(temporary, target, target + OriginalSuffix);
+                else
+                {
+                    using (File.Open(target + AbsentSuffix, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                    try { File.Move(temporary, target); }
+                    catch
+                    {
+                        File.Delete(target + AbsentSuffix);
+                        throw;
+                    }
+                }
+                return launch();
+            }
+            finally
+            {
+                try { RestorePreferences(target, recovering: false); }
+                finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            }
         }
 
         private string GetLaunchItemLauncherLocation(LaunchItem item)

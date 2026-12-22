@@ -42,7 +42,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
-    <PlatformTarget>AnyCPU</PlatformTarget>
+    <PlatformTarget>x86</PlatformTarget>
     <DebugType>pdbonly</DebugType>
     <Optimize>true</Optimize>
     <OutputPath>bin\Release\</OutputPath>
@@ -61,14 +61,33 @@
       <HintPath>Externals\CSharpCLI.dll</HintPath>
     </Reference>
     <Reference Include="Decal.Adapter">
-      <HintPath>..\..\..\..\..\Games\Decal 3.0\Decal.Adapter.dll</HintPath>
+      <HintPath>..\externals\MagFilterSupporting\Decal.Adapter.dll</HintPath>
     </Reference>
+    <!-- Both assemblies share the installer directory. Use the JSON build that
+         also loads in the filter's CLR 2 host. -->
     <Reference Include="Newtonsoft.Json, Version=13.0.0.0, Culture=neutral, PublicKeyToken=30ad4fe6b2a6aeed, processorArchitecture=MSIL">
-      <HintPath>..\packages\Newtonsoft.Json.13.0.3\lib\net45\Newtonsoft.Json.dll</HintPath>
+      <HintPath>..\packages\Newtonsoft.Json.13.0.3\lib\net20\Newtonsoft.Json.dll</HintPath>
     </Reference>
-    <Reference Include="RestSharp, Version=105.2.3.0, Culture=neutral, processorArchitecture=MSIL">
-      <HintPath>..\packages\RestSharp.105.2.3\lib\net45\RestSharp.dll</HintPath>
+    <Reference Include="stdole">
+      <HintPath>$(MSBuildProgramFiles32)\Microsoft.NET\Primary Interop Assemblies\stdole.dll</HintPath>
+      <Private>True</Private>
     </Reference>
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.Security" />
+    <Compile Include="..\ReleaseVersion.cs"><Link>ReleaseVersion.cs</Link></Compile>
+    <EmbeddedResource Include="$(UpdateCertificate)" Condition="'$(UpdateCertificate)' != ''">
+      <LogicalName>ThwargLauncher.UpdateSigner.cer</LogicalName>
+      <WithCulture>false</WithCulture>
+    </EmbeddedResource>
+    <Compile Include="Updates\InstallerProcess.cs" />
+    <Compile Include="Updates\UpdateService.cs" />
+    <Compile Include="Updates\UpdateWindow.xaml.cs">
+      <DependentUpon>UpdateWindow.xaml</DependentUpon>
+    </Compile>
+    <Page Include="Updates\UpdateWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Reference Include="System" />
     <Reference Include="System.Configuration" />
     <Reference Include="System.Data" />
@@ -84,15 +103,11 @@
     <Reference Include="System.Xaml">
       <RequiredTargetFramework>4.0</RequiredTargetFramework>
     </Reference>
-    <Reference Include="ThwargFilter, Version=5.4.0.0, Culture=neutral, processorArchitecture=x86">
-      <SpecificVersion>False</SpecificVersion>
-      <HintPath>bin\Debug\ThwargFilter.dll</HintPath>
-    </Reference>
     <Reference Include="VCS5">
-      <HintPath>..\..\..\..\..\Games\VirindiPlugins\VirindiChatSystem5\VCS5.dll</HintPath>
+      <HintPath>..\externals\MagFilterSupporting\VCS5.dll</HintPath>
     </Reference>
     <Reference Include="VirindiViewService">
-      <HintPath>..\..\..\..\..\Games\VirindiPlugins\VirindiViewService\VirindiViewService.dll</HintPath>
+      <HintPath>..\externals\MagFilterSupporting\VirindiViewService.dll</HintPath>
     </Reference>
     <Reference Include="WindowsBase" />
     <Reference Include="PresentationCore" />
@@ -103,6 +118,8 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </ApplicationDefinition>
+    <Compile Include="GameLaunching\ClientArguments.cs" />
+    <Compile Include="AccountManagement\SavedPassword.cs" />
     <Compile Include="AccountManagement\AccessLevel.cs" />
     <Compile Include="AccountManagement\AccountCharacter.cs" />
     <Compile Include="AccountManagement\AccountEditor.xaml.cs">
@@ -342,9 +359,9 @@
     </Content>
   </ItemGroup>
   <ItemGroup>
-    <BootstrapperPackage Include=".NETFramework,Version=v4.5">
+    <BootstrapperPackage Include=".NETFramework,Version=v4.8">
       <Visible>False</Visible>
-      <ProductName>Microsoft .NET Framework 4.5 %28x86 and x64%29</ProductName>
+      <ProductName>Microsoft .NET Framework 4.8 %28x86 and x64%29</ProductName>
       <Install>true</Install>
     </BootstrapperPackage>
     <BootstrapperPackage Include="Microsoft.Net.Client.3.5">
@@ -367,6 +384,14 @@
     <Folder Include="UtilityCode\DecalInjection\" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\ThwargFilter\ThwargFilter.csproj">
+      <Project>{357BEB06-5599-4E29-A147-309EE255C10A}</Project>
+      <Name>ThwargFilter</Name>
+    </ProjectReference>
+    <Content Include="..\ThwargFilter\app.config">
+      <Link>ThwargFilter.dll.config</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <ProjectReference Include="..\SubProjects\Intelli.WPF.Controls\Intelli.WPF.Controls.csproj">
       <Project>{769d993c-2867-4212-be80-b70e4862ebc5}</Project>
       <Name>Intelli.WPF.Controls</Name>

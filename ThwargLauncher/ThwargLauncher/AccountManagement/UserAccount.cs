@@ -9,6 +9,9 @@ namespace ThwargLauncher
 {
     public class UserAccount : INotifyPropertyChanged
     {
+        // Set only on the live rows. Detached editor copies and file records
+        // do not carry an owner or persist this reference.
+        internal AccountManager Owner { get; set; }
         public UserAccount(string accountName)
         {
             this.Name = accountName;
@@ -149,13 +152,9 @@ namespace ThwargLauncher
             get
             {
                 var serverInfos = new List<string>();
-                foreach (Server server in _servers)
+                foreach (var server in SelectedServers)
                 {
-                    if (server.ServerSelected)
-                    {
-                        string entry = server.StatusSummary;
-                        serverInfos.Add(entry);
-                    }
+                    serverInfos.Add(server.StatusSummary);
                 }
                 string text = DisplayName;
                 if (serverInfos.Any())
@@ -186,9 +185,19 @@ namespace ThwargLauncher
                 //OnPropertyChanged(key);
             }
         }
+        internal void ApplySavedProperties(UserAccount edited)
+        {
+            foreach (var pair in edited.GetAllProperties())
+                SetPropertyValue(pair.Key, pair.Value);
+            ProtectPassword = edited.ProtectPassword;
+            // The profile may be locked, so the live row cannot rely on a
+            // subsequent reload to refresh its display name and other bindings.
+            OnPropertyChanged(string.Empty);
+        }
         public IDictionary<string, string> GetAllProperties() { return _properties; }
 
         public string Name { get { return GetPropertyValue("Name"); } set { SetPropertyValue("Name", value); } }
+        public bool ProtectPassword { get; set; }
         public string Password { get { return GetPropertyValue("Password"); } set { SetPropertyValue("Password", value); } }
         public string CustomLaunchPath { get { return GetPropertyValue("LaunchPath"); } }
         public string CustomPreferencePath { get { return GetPropertyValue("PreferencePath"); } }

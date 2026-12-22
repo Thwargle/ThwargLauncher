@@ -16,7 +16,7 @@ namespace ThwargLauncher
         private readonly GameSessionMap _gameSessionMap;
         // Rest of members
         private object _launchTimingLock = new object();
-        private DateTime _launchRequestedTimeUtc = DateTime.MinValue;
+        private bool _launchRequested;
         private DateTime _lastLaunchInitiatedUtc = DateTime.MinValue;
         private int _serverIndex;
         private int _serverTotal;
@@ -31,10 +31,6 @@ namespace ThwargLauncher
         public delegate void ReportAccountStatusHandler(ServerAccountStatusEnum accountStatus, LaunchItem launchItem);
         public event ReportAccountStatusHandler ReportAccountStatusEvent;
         private void FireReportAccountStatusEvent(ServerAccountStatusEnum accountStatus, LaunchItem launchItem) { if (ReportAccountStatusEvent != null) { ReportAccountStatusEvent(accountStatus, launchItem); } }
-
-        public delegate void ProgressChangedHandler(object sender, ProgressChangedEventArgs e);
-        public event ProgressChangedHandler ProgressChangedEvent;
-        private void FireProgressChangedEvent(object sender, ProgressChangedEventArgs e) { if (ProgressChangedEvent != null) { ProgressChangedEvent(sender, e); } }
 
         public delegate void WorkerCompletedHandler(object sender, RunWorkerCompletedEventArgs e);
         public event WorkerCompletedHandler WorkerCompletedEvent;
@@ -60,24 +56,36 @@ namespace ThwargLauncher
 
         private void WireUpBackgroundWorker()
         {
-            _worker.WorkerReportsProgress = true;
             _worker.WorkerSupportsCancellation = true;
             _worker.DoWork += _worker_DoWork;
-            _worker.ProgressChanged += (s, e) => FireProgressChangedEvent(s, e);
             _worker.RunWorkerCompleted += (s, e) => FireWorkerCompletedEvent(s, e);
         }
 
         public void LaunchQueue(ConcurrentQueue<LaunchItem> launchQueue, string clientExeLocation)
         {
             WorkerArgs args = new WorkerArgs() { ConcurrentLaunchQueue = launchQueue, ClientExeLocation = clientExeLocation };
+            _reloading = false;
             _worker.RunWorkerAsync(args);
+        }
+
+        private volatile bool _reloading;
+        public void CancelForReload()
+        {
+            _reloading = true;
+            _worker.CancelAsync();
+        }
+        private volatile bool _shuttingDown;
+        public void CancelForShutdown()
+        {
+            _shuttingDown = true;
+            _worker.CancelAsync();
         }
 
         public bool IsLaunchDue()
         {
             lock (_launchTimingLock)
             {
-                if (_launchRequestedTimeUtc > _lastLaunchInitiatedUtc)
+                if (_launchRequested)
                 {
                     return true;
                 }
@@ -97,10 +105,7 @@ namespace ThwargLauncher
         {
             lock (_launchTimingLock)
             {
-                if (_launchRequestedTimeUtc > DateTime.UtcNow)
-                {
-                    _launchRequestedTimeUtc = DateTime.UtcNow;
-                }
+                _launchRequested = true;
             }
         }
 
@@ -110,6 +115,7 @@ namespace ThwargLauncher
             if (args == null) { return; }
             lock (_launchTimingLock)
             {
+                _launchRequested = false;
                 _lastLaunchInitiatedUtc = DateTime.UtcNow;
             }
             _serverIndex = 0;
@@ -117,58 +123,77 @@ namespace ThwargLauncher
             _serverTotal = globalQueue.Count;
             if (_serverTotal == 0) { return; }
 
-            LaunchItem launchItem = null;
-            var accountLaunchTimes = _gameSessionMap.GetLaunchAccountTimes();
-
-            while (globalQueue.TryDequeue(out launchItem))
-            {
-                int threadDelayMs = ConfigSettings.GetConfigInt("ThreadGameLaunchDelayMs", 100);
-                Thread.Sleep(threadDelayMs);
-                new Thread((x) =>
-                {
-                    Thread.CurrentThread.IsBackground = true;
-                    launchGameFromItem(args, (LaunchItem)x, accountLaunchTimes);
-                }).Start(launchItem);
-
-                if (_worker.CancellationPending)
-                {
-                    e.Cancel = true;
-                    return;
-                }
-            }
-        }
-
-        void launchGameFromItem(WorkerArgs args, LaunchItem launchItem, Dictionary<string, DateTime> accountLaunchTimes)
-        {
-            Logger.WriteDebug("launchGameFromItem on thread {0}: Account={1}, Server={2}, Char={3}",
-                Thread.CurrentThread.ManagedThreadId,
-                launchItem.AccountName, launchItem.ServerName, launchItem.CharacterSelected);
-            LaunchManager mgr = new LaunchManager(args.ClientExeLocation, launchItem, accountLaunchTimes);
-            mgr.ReportStatusEvent += (status, item) => FireReportLaunchItemStatusEvent(status, item);
-            LaunchManager.LaunchManagerResult launchResult;
-            GameSession session = null;
+            var pending = new List<Task>();
+            var pendingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int delay = Math.Max(0, ConfigSettings.GetConfigInt("ThreadGameLaunchDelayMs", 100));
             try
             {
-                session = _gameSessionMap.StartLaunchingSession(launchItem.ServerName, launchItem.AccountName);
-                FireReportAccountStatusEvent(ServerAccountStatusEnum.Starting, launchItem);
-                launchResult = mgr.LaunchGameHandlingDelaysAndTitles(_worker);
+                LaunchItem next;
+                while (!_worker.CancellationPending && globalQueue.TryDequeue(out next))
+                {
+                    for (int remaining = delay; remaining > 0 && !_worker.CancellationPending; remaining -= 100)
+                        Thread.Sleep(Math.Min(remaining, 100));
+                    if (_worker.CancellationPending) break;
+
+                    var item = next;
+                    bool custom = !string.IsNullOrEmpty(item.CustomPreferencePath);
+                    // Exact account and server names identify a session. Older
+                    // filters share one case-insensitive request/response filename.
+                    string path = ThwargFilter.FileLocations.GetCurrentLaunchFilePath(item.ServerName, item.AccountName);
+                    bool sharedPath = pendingFiles.Contains(path);
+                    if (custom || sharedPath)
+                    {
+                        if (sharedPath)
+                        {
+                            string warning = "Waiting for the previous login because these names share a ThwargFilter launch file.";
+                            Logger.WriteInfo(warning);
+                            FireReportLaunchItemStatusEvent(GameStatusNotice.CreateWaiting(warning), item);
+                        }
+                        Task.WaitAll(pending.ToArray());
+                        pending.Clear();
+                        pendingFiles.Clear();
+                        if (_worker.CancellationPending) break;
+                    }
+                    var session = _gameSessionMap.StartLaunchingSession(item.ServerName, item.AccountName);
+                    if (session == null) continue;
+                    if (custom) LaunchOne(args, item, session);
+                    else
+                    {
+                        pendingFiles.Add(path);
+                        pending.Add(Task.Run(() => LaunchOne(args, item, session)));
+                    }
+                }
             }
             finally
             {
-                _gameSessionMap.EndLaunchingSession(launchItem.ServerName, launchItem.AccountName);
+                Task.WaitAll(pending.ToArray());
+                e.Cancel = _worker.CancellationPending;
             }
+        }
 
-            if (launchResult.Success)
+        private void LaunchOne(WorkerArgs args, LaunchItem item, GameSession session)
+        {
+            try
             {
-                ++_serverIndex;
-                // Let's just wait for game monitor to check if the character list changed
-                // b/c the AccountManager is subscribed for that event
-                //CallUiNotifyAvailableCharactersChanged(); // Pick up any characters - experimental 2017-04-10
-                // CallUiLoadUserAccounts(); // Pick up any characters - before 2017-04-10
-                _gameSessionMap.StartSessionWatcher(session);
-                session.WindowHwnd = launchResult.Hwnd;
-                // session.ProcessId is already populated
-                FireReportLaunchItemStatusEvent(GameStatusNotice.CreateSuccess("Launched"), launchItem);
+                if (_worker.CancellationPending) return;
+                var manager = new LaunchManager(args.ClientExeLocation, item,
+                    client => _gameSessionMap.BindProcess(session, client));
+                manager.ReportStatusEvent += FireReportLaunchItemStatusEvent;
+                FireReportAccountStatusEvent(ServerAccountStatusEnum.Starting, item);
+                var result = manager.LaunchGameHandlingDelaysAndTitles(_worker, () => !_shuttingDown && !_reloading);
+                if (result.Success)
+                {
+                    session.Confirmed = !item.IsSimpleLaunch;
+                    session.WindowHwnd = result.Hwnd;
+                    FireReportLaunchItemStatusEvent(GameStatusNotice.CreateSuccess("Launched"), item);
+                }
+            }
+            finally
+            {
+                if (_worker.CancellationPending) session.SuppressRelaunch = true;
+                _gameSessionMap.EndLaunchingSession(session);
+                Interlocked.Increment(ref _serverIndex);
+                FireReportAccountStatusEvent(session.Client == null ? ServerAccountStatusEnum.None : session.Status, item);
             }
         }
     }

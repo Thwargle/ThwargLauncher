@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Configuration;
 using System.Linq;
+using System.Windows;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -24,7 +25,7 @@ namespace ThwargLauncher
         private LogWriter _logWriter = null;
         private CommandManager _commandManager = null;
         private ServerMonitor _monitor = null;
-        private bool _autoLaunchOnStart = false;
+        private bool? _autoLaunchOnStart;
 
         public AppCoordinator()
         {
@@ -32,8 +33,13 @@ namespace ThwargLauncher
 
             ConfigureLogger();
 
-            MigrateSettingsIfNeeded();
+            if (!MigrateSettingsIfNeeded())
+            {
+                Application.Current.Shutdown(1);
+                return;
+            }
 
+            UpdateService.CleanCache();
             ParseCommandLine();
 
             var dwMode = UtilityCode.WinSetErrorMode.SetErrorMode(UtilityCode.WinSetErrorMode.ErrorModes.SEM_NOGPFAULTERRORBOX);
@@ -44,60 +50,50 @@ namespace ThwargLauncher
             ShowMainWindow();
 
             BeginMonitoringServers();
+            if (!Properties.Settings.Default.SkipAutoUpdate)
+                Application.Current.Dispatcher.BeginInvoke(new Action(() => UpdateWindow.Check(false)));
         }
-        private void MigrateSettingsIfNeeded()
+        private bool MigrateSettingsIfNeeded()
         {
             try
             {
-                if (Properties.Settings.Default.NeedsUpgrade)
-                {
-                    Properties.Settings.Default.Upgrade();
-
-                    // In case the window layout changed, do not persist this window
-                    // because it is not resizable, so user cannot fix it if the size is wrong
-                    var settings = PersistenceHelper.SettingsFactory.Get();
-                    string key = "AddServerPlacement";
-                    settings.SetString(key, null);
-
-                    Properties.Settings.Default.NeedsUpgrade = false;
-                    Properties.Settings.Default.Save();
-                }
+                UpgradeSettings(Properties.Settings.Default);
+                return true;
             }
             catch (Exception exc)
             {
-                string debug = exc.ToString();
-                // Tried to get path from ConfigurationManager.OpenExeConfiguration... 
-                //   but it throws exception
-                // Too early to have configured logging
-                // so we don't try to log this
-                Logger.WriteError("Failed to read configuration settings: " + exc.ToString());
-                DeleteAllOurUserConfigs();
-                System.Windows.MessageBox.Show("User settings failed to upgrade. Please run ThwargLauncher again.",
-                    "Settings Error", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Hand);
-                System.Diagnostics.Process.GetCurrentProcess().Kill();
+                Logger.WriteError("Failed to upgrade settings: " + exc);
+                MessageBox.Show("Your previous settings could not be loaded. Your configuration files were kept. " +
+                    "Check the launcher log and try again.", "Settings error", MessageBoxButton.OK, MessageBoxImage.Error);
+                return false;
             }
         }
-        private void DeleteAllOurUserConfigs()
+        internal static void UpgradeSettings(Properties.Settings settings)
         {
-            string localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            DeleteDirectory(localData, "Thwargle_Games");
-            DeleteDirectory(localData, "ThwargLauncher");
-            DeleteDirectory(localData, "ThwargleGames");
-        }
-        private void DeleteDirectory(string parent, string child)
-        {
-            try
+            bool upgrade = settings.NeedsUpgrade;
+            string legacy = settings.SimpleLaunch_Password;
+            if (upgrade)
             {
-                if (parent.Length < 20) { return; }
-                if (!parent.Contains("AppData")) { return; }
-                string path = System.IO.Path.Combine(parent, child);
-                System.IO.Directory.Delete(path, recursive: true);
-            }
-            catch
-            {
+                // Upgrade() can write user.config before returning. Exclude the plaintext
+                // field and completion flag from the provider's automatic copy.
+                legacy = settings.GetPreviousVersion(nameof(settings.SimpleLaunch_Password)) as string ?? legacy;
+                foreach (var name in new[] { nameof(settings.SimpleLaunch_Password), nameof(settings.NeedsUpgrade) })
+                    settings.Properties[name].Attributes[typeof(NoSettingsVersionUpgradeAttribute)] =
+                        new NoSettingsVersionUpgradeAttribute();
 
+                settings.Upgrade();
+                PersistenceHelper.SettingsFactory.Get().SetString("AddServerPlacement", null);
             }
+            if (!upgrade && string.IsNullOrEmpty(legacy)) return;
+
+            // Never replace an existing protected value with an older password.
+            if (!string.IsNullOrEmpty(legacy) && string.IsNullOrEmpty(settings.SimpleLaunch_WindowsPassword))
+                settings.SimpleLaunch_WindowsPassword = SavedPassword.Protect(legacy);
+            settings.SimpleLaunch_Password = "";
+            settings.NeedsUpgrade = false;
+            settings.Save();
         }
+
         private void ParseCommandLine()
         {
             try
@@ -142,18 +138,15 @@ namespace ThwargLauncher
                 }
                 if (parser.IsParsed("AutoLaunchOnStart"))
                 {
-                    var value = parser.GetValue("AutoLaunchOnStart");
-                    _autoLaunchOnStart = PersistenceHelper.AppSettings.ObjToBool(value, false);
+                    var values = parser.GetValues("AutoLaunchOnStart");
+                    _autoLaunchOnStart = values.Length == 0 ||
+                        PersistenceHelper.AppSettings.ObjToBool(values[0], false);
                 }
             }
             catch (Exception exc)
             {
                 throw new Exception("Error reading command line arguments", exc);
             }
-        }
-        public static void RemoveObsoleteProcess(int processId)
-        {
-            theAppCoordinator._gameMonitor.RemoveGameByPid(processId);
         }
         /// <summary>
         /// Launch thread to monitor game files
@@ -205,7 +198,7 @@ namespace ThwargLauncher
         }
         private void ShowMainWindow()
         {
-            _mainWindow = new MainWindow(_mainViewModel, _gameSessionMap, _gameMonitor);
+            _mainWindow = new MainWindow(_mainViewModel, _gameSessionMap, _gameMonitor, _autoLaunchOnStart);
             _mainWindow.Closing += mainWindow_Closing;
             _mainWindow.Show();
             if (TryGetLastUsedSimpleLaunch())
@@ -242,20 +235,74 @@ namespace ThwargLauncher
                 }
                 );
         }
-        void mainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        internal static bool ReadyForUpdate()
         {
+            var app = theAppCoordinator;
+            if (app._stopping || app._mainWindow.LaunchInProgress ||
+                app._gameSessionMap.HasSessions)
+                return false;
+            var games = System.Diagnostics.Process.GetProcessesByName("acclient");
+            foreach (var game in games) game.Dispose();
+            return games.Length == 0 && !Application.Current.Windows.Cast<Window>().Any(w =>
+                w.IsVisible && !(w is MainWindow || w is HelpWindow || w is SimpleLaunchWindow || w is UpdateWindow));
+        }
+
+        internal static async Task CloseForUpdate()
+        {
+            var app = theAppCoordinator;
+            var simple = Application.Current.Windows.OfType<SimpleLaunchWindow>().FirstOrDefault(w => w.IsVisible);
+
+            // Do every fallible save on the UI thread before disabling the views or
+            // stopping their workers. A failed save leaves the editor open for retry.
+            simple?.SaveForUpdate();
+            app._mainWindow.SaveWindow(true);
+            app._mainViewModel.ShutSubsidiaryWindows();
+            if (!ReadyForUpdate()) throw new InvalidOperationException("Close game clients and editors before updating.");
+
+            app._stopping = true;
+            app._mainWindow.StopForUpdate();
+            if (simple != null) simple.IsEnabled = false;
+            await app.StopMonitoringAsync();
+            app._stopped = true;
+            // Closing Simple View also closes its owner through OnSimpleLaunchWindowClosing.
+            if (simple != null) simple.CloseAfterSave();
+            else app._mainWindow.Close();
+            if (Application.Current.Windows.Cast<Window>().Any(w => w == simple || w == app._mainWindow))
+                throw new OperationCanceledException("The launcher could not close.");
+        }
+
+        private bool _stopping;
+        private bool _stopped;
+        async void mainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (e.Cancel || _stopped) return;
+            e.Cancel = true;
+            if (_stopping) return;
+            _stopping = true;
+            foreach (var window in Application.Current.Windows.OfType<UpdateWindow>().ToArray()) window.Close();
+            _mainWindow.IsEnabled = false;
             _mainViewModel.ShutSubsidiaryWindows();
+            await StopMonitoringAsync();
+            // Defer Close even when StopMonitor completed synchronously.
+            _stopped = true;
+            _ = _mainWindow.Dispatcher.BeginInvoke(new Action(_mainWindow.Close));
+        }
+
+        private async Task StopMonitoringAsync()
+        {
             EndMonitoringGame();
-            if (_monitor != null)
+            try
             {
-                _monitor.StopMonitor();
+                if (_monitor != null) await _monitor.StopMonitor();
             }
+            catch (Exception exc) { Logger.WriteError("Stopping server monitor: " + exc.Message); }
         }
         private void EndMonitoringGame()
         {
             _uiGameMonitorBridge.Stop();
-            _gameMonitor.RemoveAllSessions();
             _gameMonitor.Stop();
+            _commandManager.StopHandling();
+            _gameMonitor.RemoveAllSessions();
         }
         public static GameSession GetTheGameSessionByServerAccount(string serverName, string accountName)
         {

@@ -25,15 +25,22 @@ namespace ThwargLauncher.AccountManagement
             InitializeComponent();
             ThwargLauncher.AppSettings.WpfWindowPlacementSetting.Persist(this);
         }
-        private void WriteAccountSettings()
-        {
-            AccountEditorViewModel vm = (this.DataContext as AccountEditorViewModel);
-            vm.StoreToDisk();
-        }
         private void ApplyBtn_Click(object sender, RoutedEventArgs e)
         {
-            WriteAccountSettings();
-            Close();
+            if (!Users.CommitEdit(DataGridEditingUnit.Cell, true) || !Users.CommitEdit(DataGridEditingUnit.Row, true)) return;
+            var vm = (AccountEditorViewModel)DataContext;
+            if (vm.DeletedCount > 0 && MessageBox.Show("Delete " + vm.DeletedCount + " saved account(s)?",
+                "Confirm account removal", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+                return;
+            try
+            {
+                vm.StoreToDisk();
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MainWindow.ShowErrorMessage("Could not save accounts: " + ex.Message);
+            }
         }
     }
 }

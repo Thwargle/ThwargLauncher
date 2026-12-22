@@ -39,7 +39,7 @@ namespace ThwargFilter
                 //getting the Server from the message, but then ignore it and set to the one we know works from the files
                 server = Convert.ToString(e.Message["server"]);
                 var launchInfo = LaunchControl.GetLaunchInfo();
-                server = launchInfo.ServerName;
+                if (launchInfo.IsValid) server = launchInfo.ServerName;
                 log.WriteInfo("Server as retrieved from launchInfo: " + server);
             }
 
@@ -82,23 +82,14 @@ namespace ThwargFilter
                     TimeSpan FiveMinutes = new TimeSpan(0, 0, 5, 0);
                     if (DateTime.UtcNow - launchInfo.LaunchTime < FiveMinutes)
                     {
-                        var ourCharacter = new DefaultFirstCharacter(launchInfo.ServerName, zonename, launchInfo.CharacterName);
-
-                        if (ourCharacter.ZoneId == zonename && ourCharacter.Server == server)
-                        {
-                            // Bypass movies/logos
-                            if (state == 1 || state == 2)
-                                PostMessageTools.SendMouseClick(350, 100);
-
-                            if (state == 3)
-                            {
-                                bool ok = loginCharacterTools.LoginCharacter(ourCharacter.CharacterName);
-                                if (ok)
-                                {
-                                    Heartbeat.RecordCharacterName(ourCharacter.CharacterName);
-                                }
-                            }
-                        }
+                        // The process-bound request already identifies this client.
+                        // The server can send its advertised name before the binding is written.
+                        server = launchInfo.ServerName;
+                        if (state == 1 || state == 2)
+                            PostMessageTools.SendMouseClick(350, 100);
+                        if (state == 3 && loginCharacterTools.characters != null &&
+                            loginCharacterTools.LoginCharacter(launchInfo.CharacterName))
+                            Heartbeat.RecordCharacterName(launchInfo.CharacterName);
                     }
                     else
                     {

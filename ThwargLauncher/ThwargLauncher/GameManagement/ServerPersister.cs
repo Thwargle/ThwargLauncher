@@ -90,7 +90,6 @@ namespace ThwargLauncher.GameManagement
                             new XElement("GameApiUrlKey", server.GameApiUrl),
                             new XElement("LoginServerUrlKey", server.LoginServerUrl),
                             new XElement("enable_login", "true"),
-                            new XElement("emu", server.EMU),
                             new XElement("default_rodat", server.RodatSetting),
                             new XElement("default_secure", server.SecureSetting),
                             new XElement("visibility", server.VisibilitySetting),
@@ -106,7 +105,7 @@ namespace ThwargLauncher.GameManagement
             {
                 try
                 {
-                    using (XmlTextReader reader = new XmlTextReader(filepath))
+                    using (var reader = XmlReader.Create(filepath, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }))
                     {
                         var xmlDoc2 = new XmlDocument();
                         xmlDoc2.Load(reader);
@@ -150,7 +149,10 @@ namespace ThwargLauncher.GameManagement
                             si.ServerStatus = ParseStatus(statusstr, defval: ServerModel.StatusEnum.Undefined);
                             string visibilitystr = GetOptionalSubvalue(node, "visibility", "Visible");
                             si.VisibilitySetting = ParseVisibility(visibilitystr, defval: ServerModel.VisibilityEnum.Visible);
-                            si.CustomLaunchPath = GetOptionalSubvalue(node, "custom_launch_path", null);
+                            // The downloaded browser catalog also uses the User source enum.
+                            // Only the local user file may select an executable.
+                            if (filepath == _userServersFilepath)
+                                si.CustomLaunchPath = GetOptionalSubvalue(node, "custom_launch_path", null);
                             list.Add(si);
                         }
                     }
@@ -158,6 +160,8 @@ namespace ThwargLauncher.GameManagement
                 catch (Exception exc)
                 {
                     Logger.WriteInfo("Unable to parse Published Server List: " + exc.ToString());
+                    if (filepath == _userServersFilepath) throw;
+                    list.Clear();
                 }
 
             }
@@ -303,11 +307,77 @@ namespace ThwargLauncher.GameManagement
             return publishedServers;
         }
 
+        // While the catalog is incomplete remember which names have already
+        // been handled, so a user's later deletion remains effective.
+        internal bool ImportProfileServers(IEnumerable<string> profileNames, IEnumerable<ServerData> catalog)
+        {
+            var path = Path.Combine(_serverDataFolder, "ImportedProfileServers.xml");
+            var handled = new HashSet<string>(StringComparer.Ordinal);
+            if (File.Exists(path))
+                foreach (var element in XDocument.Load(path).Root.Elements("Name")) handled.Add(element.Value);
+
+            var available = catalog.ToList();
+            var additions = new List<ServerModel>();
+            bool complete = available.Count > 0;
+            int previousCount = handled.Count;
+            foreach (string name in profileNames.Where(n => !string.IsNullOrWhiteSpace(n)).Distinct())
+            {
+                if (handled.Contains(name)) continue;
+                if (ServerManager.ServerList.Any(s => s.ServerName == name))
+                {
+                    handled.Add(name);
+                    continue;
+                }
+                var data = available.FirstOrDefault(s => s.ServerName == name);
+                if (data == null)
+                {
+                    var matches = available.Where(s => string.Equals(s.ServerName, name, StringComparison.OrdinalIgnoreCase))
+                        .Take(2).ToList();
+                    if (matches.Count == 1) data = matches[0];
+                }
+                // One catalog identity can be referenced with different spellings
+                // by several old profiles. Keep just one local server for it.
+                var existing = ServerManager.ServerList.Concat(additions)
+                    .Where(s => string.Equals(s.ServerName, name, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (data != null && existing.Count == 1 && existing[0].ServerId == data.ServerId)
+                {
+                    handled.Add(name);
+                    continue;
+                }
+                if (data == null || ServerManager.ServerList.Concat(additions).Any(s => s.ServerId == data.ServerId))
+                {
+                    complete = false;
+                    Logger.WriteInfo("Profile server '{0}' could not be matched uniquely. Import will retry.", name);
+                    continue;
+                }
+                var imported = ServerModel.Create(data);
+                imported.ServerName = name; // Profile character keys use the exact server spelling.
+                imported.CustomLaunchPath = null;
+                additions.Add(imported);
+                handled.Add(name);
+            }
+            if (additions.Count != 0)
+            {
+                WriteServerListToFile(ServerManager.ServerList.Concat(additions));
+                foreach (var server in additions) ServerManager.ServerList.Add(server);
+            }
+            if (handled.Count != previousCount)
+            {
+                var known = new XElement("Imported", handled.Select(n => new XElement("Name", n)));
+                ThwargFilter.AtomicFile.Write(path, known.ToString());
+            }
+            return complete;
+        }
+
         public IEnumerable<ServerData> GetWildWestServerList()
         {
             DownloadWildWestServersToCacheIfPossible();
-            var wildWestServers = ReadServerList(ServerModel.ServerSourceEnum.User, ServerModel.ServerEmuEnum.GDLE, _publishedWildWestServersFilepath);
-            return wildWestServers;
+            return ReadCachedWildWestServers();
+        }
+
+        internal IEnumerable<ServerData> ReadCachedWildWestServers()
+        {
+            return ReadServerList(ServerModel.ServerSourceEnum.User, ServerModel.ServerEmuEnum.GDLE, _publishedWildWestServersFilepath);
         }
 
         private PublishedServerInfoMap LoadPublishedServerInfos()
@@ -539,7 +609,7 @@ namespace ThwargLauncher.GameManagement
         }
         private void WriteServerXmlToFile(XDocument xdoc, string filepath)
         {
-            xdoc.Save(filepath);
+            ThwargFilter.AtomicFile.Write(filepath, xdoc.ToString(), backup: true);
         }
         private static string GetSubvalue(XmlNode node, string key)
         {
@@ -611,23 +681,11 @@ namespace ThwargLauncher.GameManagement
 
         private ServerModel.StatusEnum ParseStatus(string text, ServerModel.StatusEnum defval)
         {
-            if (string.Compare(text, "Development", StringComparison.InvariantCultureIgnoreCase) == 0)
-            {
-                return ServerModel.StatusEnum.Development;
-            }
-            else if (string.Compare(text, "Experimental", StringComparison.InvariantCultureIgnoreCase) == 0)
-            {
-                return ServerModel.StatusEnum.Experimental;
-            }
-            else if (string.Compare(text, "Stable", StringComparison.InvariantCultureIgnoreCase) == 0)
-            {
-                return ServerModel.StatusEnum.Stable;
-            }
-            else
-            {
-                return defval;
-            }
+            ServerModel.StatusEnum status;
+            return Enum.TryParse(text, true, out status) && Enum.IsDefined(typeof(ServerModel.StatusEnum), status)
+                ? status : defval;
         }
+
         private static Guid StringToGuid(string text)
         {
             if (!string.IsNullOrEmpty(text))

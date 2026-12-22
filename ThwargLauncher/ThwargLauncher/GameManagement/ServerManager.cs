@@ -36,6 +36,7 @@ namespace ThwargLauncher
             }
             catch(Exception exc)
             {
+                IsLoaded = false;
                 Logger.WriteError("Unable to Load server list: " + exc.ToString());
             }
         }
@@ -78,6 +79,11 @@ namespace ThwargLauncher
         }
         internal static void SaveServerListToDisk()
         {
+            if (!IsLoaded)
+            {
+                MainWindow.ShowErrorMessage("Cannot overwrite an unreadable server list. Repair the file and restart.");
+                return;
+            }
             var userServers = ServerList.Where(s => s.ServerSource != ServerModel.ServerSourceEnum.Published);
 
             var persister = new GameManagement.ServerPersister(GetServerDataFolder());

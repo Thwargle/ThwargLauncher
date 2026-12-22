@@ -1,6 +1,7 @@
 ﻿using System;
+using System.Globalization;
+using System.IO;
 using System.Collections.Generic;
-using System.Text;
 
 namespace ThwargFilter.Channels
 {
@@ -12,41 +13,122 @@ namespace ThwargFilter.Channels
     /// </summary>
     public class ChannelWriter
     {
+        // Store only the receive position, scoped to the direction and the actual
+        // process start time. A launcher restart must not replay a client's file.
+        private string ReceiptPath(Channel channel)
+        {
+            return Path.ChangeExtension(GetChannelInboundFilepath(channel), ".receipt");
+        }
+
+        private void LoadState(Channel channel)
+        {
+            if (channel.StateLoaded || channel.StartUtc == DateTime.MinValue) return;
+            var path = ReceiptPath(channel);
+            if (File.Exists(path))
+            {
+                var fields = File.ReadAllText(path).Split(' ');
+                long start, stamp;
+                int count;
+                if (fields.Length == 3 && long.TryParse(fields[0], out start) && start == channel.StartUtc.Ticks &&
+                    long.TryParse(fields[1], out stamp) && stamp > 0 && stamp <= DateTime.MaxValue.Ticks &&
+                    int.TryParse(fields[2], out count) && count >= 0)
+                {
+                    channel.LastInboundProcessedUtc = new DateTime(stamp, DateTimeKind.Utc);
+                    channel.LegacyCount = count;
+                }
+            }
+            // The first heartbeat may advertise 1.3 before reading any commands.
+            // Preserve a live process's unacknowledged batch across reconnects.
+            var reader = new CommandWriter();
+            var previous = reader.ReadCommandsFromFile(GetChannelOutboundFilepath(channel), recovering: true);
+            if (previous != null && previous.WrittenUtc >= channel.StartUtc && previous.Commands.Count > 0)
+            {
+                var peer = reader.ReadCommandsFromFile(GetChannelInboundFilepath(channel), recovering: true);
+                DateTime ack = peer != null && peer.WrittenUtc >= channel.StartUtc
+                    ? peer.Acknowledgement : DateTime.MinValue;
+                channel.RestoreOutbound(previous, ack);
+            }
+            channel.StateLoaded = true;
+        }
+
+        // A 1.2 sender retains fractional ticks in its pending list but writes only
+        // whole seconds. Delay acknowledging that second until it has closed.
+        private static DateTime Acknowledgement(Channel channel)
+        {
+            DateTime last = channel.LastInboundProcessedUtc;
+            if (channel.LegacyCount == 0) return last;
+            // A late poll of an old snapshot says nothing about commands queued
+            // after that snapshot. Only the sender can close the second.
+            DateTime end = last.AddTicks(TimeSpan.TicksPerSecond - 1);
+            return channel.LastPeerWriteUtc > end ? end : last.AddTicks(-1);
+        }
+
         public void WriteCommandsToFile(Channel channel)
         {
-            channel.NeedsToWrite = false;
-            string filepath = GetChannelOutboundFilepath(channel);
-            var writer = new CommandWriter();
-            var cmdset = new CommandSet(channel.GetOutboundCommands(), channel.LastInboundProcessedUtc);
-            writer.WriteCommandsToFile(cmdset, filepath);
+            lock (channel.SyncRoot)
+            {
+                channel.NeedsToWrite = true;
+                LoadState(channel);
+                var ack = Acknowledgement(channel);
+                var batch = new CommandSet(channel.GetOutboundCommands(), ack);
+                new CommandWriter().WriteCommandsToFile(batch, GetChannelOutboundFilepath(channel));
+                channel.LastAcknowledgement = ack;
+                channel.NeedsToWrite = false;
+            }
         }
         public void ReadCommandsFromFile(Channel channel)
         {
-            string filepath = GetChannelInboundFilepath(channel);
-            var writer = new CommandWriter();
-            var cmdset = writer.ReadCommandsFromFile(filepath);
-            if (cmdset != null)
+            lock (channel.SyncRoot)
             {
-                // process their acknowledgement
-                channel.ProcessAcknowledgement(cmdset.Acknowledgement);
-                // Append any new commands, and figure out our new acknowledgement value
-                DateTime latestUtc = channel.LastInboundProcessedUtc;
-                foreach (var cmd in cmdset.Commands)
+                LoadState(channel);
+                var batch = new CommandWriter().ReadCommandsFromFile(GetChannelInboundFilepath(channel),
+                    allowIdleVersion: channel.StartUtc != DateTime.MinValue);
+                if (batch == null || batch.WrittenUtc < channel.StartUtc) return;
+
+                channel.PeerSupportsExtended = batch.SupportsExtendedCommands;
+                if (batch.Expired) return;
+                channel.ProcessAcknowledgement(batch.Acknowledgement);
+                DateTime last = channel.LastInboundProcessedUtc;
+                int count = channel.LegacyCount;
+                int seen = 0;
+                var pending = new List<Command>();
+                foreach (var cmd in batch.Commands)
                 {
-                    if (cmd.TimeStampUtc > channel.LastInboundProcessedUtc)
+                    DateTime stamp = cmd.TimeStampUtc;
+                    if (!cmd.LegacyTimestamp)
                     {
-                        if (cmd.TimeStampUtc > latestUtc)
-                        {
-                            latestUtc = cmd.TimeStampUtc;
-                        }
-                        channel.EnqueueInbound(cmd);
+                        if (stamp <= last) continue;
+                        last = stamp;
+                        count = 0;
                     }
+                    else
+                    {
+                        // Legacy snapshots are cumulative. Count occurrences, not
+                        // distinct strings, including commands in the startup second.
+                        if (stamp < last && (last != channel.StartUtc ||
+                            stamp.Ticks / TimeSpan.TicksPerSecond != last.Ticks / TimeSpan.TicksPerSecond)) continue;
+                        if (stamp != last)
+                        {
+                            last = stamp;
+                            seen = count = 0;
+                        }
+                        if (++seen <= count) continue;
+                        count = seen;
+                    }
+                    pending.Add(cmd);
                 }
-                if (channel.LastInboundProcessedUtc < latestUtc)
+                if (pending.Count > 0)
                 {
-                    channel.LastInboundProcessedUtc = latestUtc;
-                    channel.NeedsToWrite = true;
+                    if (channel.StartUtc != DateTime.MinValue)
+                        AtomicFile.Write(ReceiptPath(channel), string.Format(CultureInfo.InvariantCulture,
+                            "{0} {1} {2}", channel.StartUtc.Ticks, last.Ticks, count));
+                    foreach (var cmd in pending) channel.EnqueueInbound(cmd);
+                    channel.LastInboundProcessedUtc = last;
+                    channel.LegacyCount = count;
                 }
+                channel.LastPeerWriteUtc = batch.WrittenUtc;
+                if (Acknowledgement(channel) != channel.LastAcknowledgement)
+                    channel.NeedsToWrite = true;
             }
         }
         public string GetChannelOutboundFilepath(Channel channel)

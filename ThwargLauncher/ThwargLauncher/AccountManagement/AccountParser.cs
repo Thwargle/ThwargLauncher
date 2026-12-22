@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Security.Cryptography;
 
 namespace ThwargLauncher
 {
@@ -11,75 +12,104 @@ namespace ThwargLauncher
         public static string OldAccountFilePath = Path.Combine(Configuration.OldAppFolder, "Accounts.txt");
         private const string HeaderComment = @"# Name=xxx,Password=xxx,LaunchPath=c:\xxx,PreferencePath=c:\xxx,Alias=xxx";
 
+        public readonly List<int> UnreadableLines = new List<int>();
+        public string SourcePath { get; private set; }
+
+        // Empty means the file was absent. A revision belongs to the rows loaded
+        // into the window, even if the user opens the editor much later.
+        internal string Revision { get; private set; } = "";
+
+        private static string Fingerprint(Stream stream)
+        {
+            using (var hash = SHA256.Create())
+                return Convert.ToBase64String(hash.ComputeHash(stream));
+        }
+
+        internal static string CurrentRevision()
+        {
+            try
+            {
+                using (var file = File.OpenRead(AccountFilePath)) return Fingerprint(file);
+            }
+            catch (FileNotFoundException) { return ""; }
+        }
+
         public List<UserAccount> ReadOrMigrateAccounts(string oldUsersFilePath)
         {
+            UnreadableLines.Clear();
+            Revision = "";
             var charBook = ThwargFilter.CharacterBook.ReadCharacters();
             var acctList = new List<UserAccount>();
             if (File.Exists(AccountFilePath))
             {
-                acctList = ReadAccounts(charBook, AccountFilePath);
+                using (var file = File.OpenRead(AccountFilePath))
+                {
+                    Revision = Fingerprint(file);
+                    acctList = ReadAccounts(charBook, AccountFilePath);
+                }
             }
             else if (File.Exists(OldAccountFilePath))
             {
                 acctList = ReadAccounts(charBook, OldAccountFilePath);
-                WriteAccounts(acctList);
+                if (UnreadableLines.Count == 0) WriteAccounts(acctList);
             }
             else if (File.Exists(oldUsersFilePath))
             {
                 acctList = ReadOldUserNames(charBook, oldUsersFilePath);
-                WriteAccounts(acctList);
+                if (UnreadableLines.Count == 0) WriteAccounts(acctList);
             }
             else
             {
-                // Ensure characters file exists
-                CreateEmptyTextFile(AccountFilePath);
+                // Never truncate a file created by another launcher during startup.
+                using (var file = File.Open(AccountFilePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                    Revision = Fingerprint(file);
             }
             return acctList;
         }
 
-        private List<UserAccount> ReadAccounts(ThwargFilter.CharacterBook characterMgr, string accountFilepath)
+        private List<UserAccount> ReadAccounts(ThwargFilter.CharacterBook characterMgr, string accountFilepath, bool validateOnly = false)
         {
             var acctList = new List<UserAccount>();
-            string fileVersion = null;
-            using (var reader = new StreamReader(accountFilepath))
+            SourcePath = accountFilepath;
+            bool versionFound = false;
+            int lineNumber = 0;
+            foreach (var line in File.ReadLines(accountFilepath))
             {
-                while (!reader.EndOfStream)
+                ++lineNumber;
+                if (line.StartsWith("#") || line.StartsWith("'") || string.IsNullOrWhiteSpace(line)) continue;
+                if (!versionFound)
                 {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
+                    if (line.TrimEnd() != "Version=2" && !line.StartsWith("Version=2.")) throw new InvalidDataException("Expected account file version 2.");
+                    versionFound = true;
+                    continue;
+                }
+                try
+                {
+                    var fields = ParseLineIntoAttributeSet(line);
+                    if (fields == null || !fields.ContainsKey("Name") || string.IsNullOrWhiteSpace(fields["Name"]) ||
+                        !fields.ContainsKey("Password"))
+                        throw new InvalidDataException();
+                    bool protect = false;
+                    string protectedPassword;
+                    if (fields.TryGetValue("WindowsPassword", out protectedPassword))
                     {
-                        if (line.StartsWith("#") || line.StartsWith("'")) { continue; }
-                        if (fileVersion == null)
+                        if (fields["Password"].Length == 0)
                         {
-                            if (!line.StartsWith("Version="))
-                            {
-                                throw new Exception("Bad account file, first line not Version");
-                            }
-                            if (!line.StartsWith("Version=2"))
-                            {
-                                throw new Exception("Bad account file, Version not 2");
-                            }
-                            fileVersion = line.Substring("Version=".Length);
+                            fields["Password"] = SavedPassword.Unprotect(protectedPassword);
+                            protect = true;
                         }
-                        if (string.IsNullOrWhiteSpace(line))
-                        {
-                            continue;
-                        }
-                        var nameValueSet = ParseLineIntoAttributeSet(line);
-                        // Ignore any accounts that do not at least have Name & Password
-                        if (nameValueSet == null) { continue; }
-                        if (!nameValueSet.ContainsKey("Name")) { continue; }
-                        if (!nameValueSet.ContainsKey("Password")) { continue; }
-                        string accountName = nameValueSet["Name"];
-
-                        var user = new UserAccount(accountName);
-                        if (characterMgr != null)
-                        {
-                            user.LoadAllProperties(characterMgr, nameValueSet);
-                        }
-
-                        acctList.Add(user);
+                        fields.Remove("WindowsPassword");
                     }
+                    if (validateOnly) continue;
+                    var user = new UserAccount(fields["Name"]) { ProtectPassword = protect };
+                    user.LoadAllProperties(characterMgr, fields);
+                    acctList.Add(user);
+                }
+                catch (Exception ex) when (ex is FormatException || ex is InvalidDataException ||
+                    ex is System.Security.Cryptography.CryptographicException)
+                {
+                    // Report only the line number. Never log raw fields or credentials.
+                    UnreadableLines.Add(lineNumber);
                 }
             }
             return acctList;
@@ -92,10 +122,10 @@ namespace ThwargLauncher
             foreach (string pairstring in arr)
             {
                 KeyValuePair<string, string> pair = ParseIntoPair(pairstring);
-                if (!string.IsNullOrEmpty(pair.Key))
-                {
-                    nameValueSet[pair.Key] = pair.Value;
-                }
+                if (string.IsNullOrEmpty(pairstring)) continue;
+                if (string.IsNullOrEmpty(pair.Key) || nameValueSet.ContainsKey(pair.Key))
+                    throw new InvalidDataException();
+                nameValueSet.Add(pair.Key, pair.Value);
             }
             return nameValueSet;
         }
@@ -116,57 +146,48 @@ namespace ThwargLauncher
             return pair;
 
         }
-        private string GetSetValue(Dictionary<string, string> set, string name, string defval = null)
-        {
-            if (set.ContainsKey(name))
-            {
-                return set[name];
-            }
-            else
-            {
-                return defval;
-            }
-        }
-        private void CreateEmptyTextFile(string filepath)
-        {
-            if (!File.Exists(filepath))
-            {
-                using (var fileStream = File.Create(filepath))
-                {
-                    // deliberately creating empty file
-                }
-            }
-        }
-
         public void WriteAccounts(IEnumerable<UserAccount> acctList)
         {
-            using (StreamWriter writer = new StreamWriter(AccountFilePath))
+            WriteAccountsIfUnchanged(acctList, Revision);
+        }
+
+        internal void WriteAccountsIfUnchanged(IEnumerable<UserAccount> acctList, string expectedRevision)
+        {
+            // Editors create a fresh parser and the file may have changed while
+            // the dialog was open. Never replace damaged rows with a partial list.
+            if (UnreadableLines.Count != 0)
+                throw new InvalidDataException("Repair unreadable account records before saving.");
+            var writer = new StringBuilder();
+            writer.AppendLine(HeaderComment);
+            writer.AppendLine("Version=2");
+            foreach (var acct in acctList)
             {
-                writer.WriteLine(HeaderComment);
-                writer.WriteLine("Version=2");
-                foreach (var acct in acctList)
+                if (string.IsNullOrWhiteSpace(acct.Name) || acct.Password == null)
+                    throw new InvalidDataException("Cannot save an incomplete account.");
+                var fields = new Dictionary<string, string>(acct.GetAllProperties());
+                if (acct.ProtectPassword)
                 {
-                    StringBuilder line = new StringBuilder();
-                    foreach (KeyValuePair<string, string> property in acct.GetAllProperties())
-                    {
-                        if (line.Length > 0) { line.Append(",");}
-                        line.AppendFormat("{0}={1}", Encode(property.Key), Encode(property.Value));
-                    }
-                        /*
-                    string line = string.Format(
-                        "Name={0},Password={1}",
-                        acct.Name, acct.Password);
-                    if (!string.IsNullOrEmpty(acct.CustomLaunchPath))
-                    {
-                        line += string.Format(",LaunchPath={0}", acct.CustomLaunchPath);
-                    }
-                    if (!string.IsNullOrEmpty(acct.CustomLaunchPath))
-                    {
-                        line += string.Format(",PreferencePath={0}", acct.CustomPreferencePath);
-                    }
-                         * */
-                    writer.WriteLine(line.ToString());
+                    fields["WindowsPassword"] = SavedPassword.Protect(acct.Password);
+                    fields["Password"] = "";
                 }
+                var values = new List<string>();
+                foreach (var field in fields)
+                    values.Add(Encode(field.Key) + "=" + Encode(field.Value ?? ""));
+                writer.AppendLine(string.Join(",", values));
+            }
+            // Serialize the comparison and atomic replacement across launcher instances.
+            using (File.Open(AccountFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                if (File.Exists(AccountFilePath)) ReadAccounts(null, AccountFilePath, validateOnly: true);
+                if (UnreadableLines.Count != 0)
+                    throw new InvalidDataException("Repair unreadable account records before saving.");
+                if (CurrentRevision() != expectedRevision)
+                    throw new IOException("Accounts changed on disk. Close the editor and reload accounts before trying again.");
+
+                string contents = writer.ToString();
+                ThwargFilter.AtomicFile.Write(AccountFilePath, contents, backup: true);
+                using (var bytes = new MemoryStream(Encoding.UTF8.GetBytes(contents)))
+                    Revision = Fingerprint(bytes);
             }
         }
         /// <summary>
@@ -174,6 +195,8 @@ namespace ThwargLauncher
         /// </summary>
         private string Encode(string text)
         {
+            if (text.IndexOfAny(new[] { '\r', '\n' }) >= 0)
+                throw new InvalidDataException("Account values cannot contain line breaks.");
             text = text.Replace("^", "^u");
             text = text.Replace(",", "^c");
             text = text.Replace("=", "^e");
@@ -189,29 +212,21 @@ namespace ThwargLauncher
         private List<UserAccount> ReadOldUserNames(ThwargFilter.CharacterBook charBook, string oldUsersFilePath)
         {
             var acctList = new List<UserAccount>();
-            using (var reader = new StreamReader(oldUsersFilePath))
+            SourcePath = oldUsersFilePath;
+            int lineNumber = 0;
+            foreach (var line in File.ReadLines(oldUsersFilePath))
             {
-                while (!reader.EndOfStream)
+                ++lineNumber;
+                if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#") || line.StartsWith("'")) continue;
+                var arr = line.Split(new[] { ',' }, 2);
+                if (arr.Length != 2 || string.IsNullOrWhiteSpace(arr[0]))
                 {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
-                    {
-                        if (string.IsNullOrWhiteSpace(line))
-                        {
-                            continue;
-                        }
-                        string[] arr = line.Split(',');
-                        if (arr.Length != 2) { continue; }
-                        string accountName = arr[0];
-                        string password = arr[1];
-
-                        var user = new UserAccount(accountName)
-                            {
-                                Password = password
-                            };
-                        acctList.Add(user);
-                    }
+                    UnreadableLines.Add(lineNumber);
+                    continue;
                 }
+                var user = new UserAccount(arr[0]);
+                user.LoadAllProperties(charBook, new Dictionary<string, string> { { "Password", arr[1] } });
+                acctList.Add(user);
             }
             return acctList;
         }

@@ -22,6 +22,8 @@ namespace ThwargLauncher.AccountManagement
             public int CharacterLoginCommandsCount { get; set; }
             public string CharacterLoginCommandListString { get; set; }
             public int WaitTimeMs { get; set; }
+            internal int StoredWait { get; set; }
+            internal string OriginalCommands { get; set; }
             public ICommand SaveCurrentLoginCmdsCommand { get; set; }
         }
 
@@ -53,6 +55,8 @@ namespace ThwargLauncher.AccountManagement
                     CharacterLoginCommandsCount = globalCmds.Commands.Count,
                     CharacterLoginCommandListString = CmdQueueToString(globalCmds.Commands),
                     WaitTimeMs = globalCmds.WaitMillisencds,
+                    StoredWait = globalCmds.GetInternalWaitValue(),
+                    OriginalCommands = CmdQueueToString(globalCmds.Commands),
                     SaveCurrentLoginCmdsCommand = new DelegateCommand(PerformSaveCurrentLoginCmds)
                 });
 
@@ -74,6 +78,8 @@ namespace ThwargLauncher.AccountManagement
                                 CharacterLoginCommandsCount = cmds.Commands.Count,
                                 CharacterLoginCommandListString = CmdQueueToString(cmds.Commands),
                                 WaitTimeMs = cmds.WaitMillisencds,
+                                StoredWait = cmds.GetInternalWaitValue(),
+                                OriginalCommands = CmdQueueToString(cmds.Commands),
                                 SaveCurrentLoginCmdsCommand = new DelegateCommand(PerformSaveCurrentLoginCmds)
                             }
                             );
@@ -83,27 +89,30 @@ namespace ThwargLauncher.AccountManagement
         }
         private void PerformSaveCurrentLoginCmds()
         {
-            // SelectedCharacter doesn't work
-
-            foreach (var charact in _characters)
+            try
             {
-                SaveLoginCommands(charact);
+                foreach (var row in _characters.Where(c => c.CharacterLoginCommandListString != c.OriginalCommands))
+                {
+                    SaveLoginCommands(row);
+                    row.OriginalCommands = row.CharacterLoginCommandListString;
+                }
+                LoadCharacterConfiguration();
             }
-            LoadCharacterConfiguration();
-            // doesn't work
-            if (SelectedCharacter == null) { return; }
-            SaveLoginCommands(SelectedCharacter);
+            catch (Exception ex)
+            {
+                MainWindow.ShowErrorMessage("Unable to save login commands: " + ex.Message);
+            }
         }
         private void SaveLoginCommands(EditableCharacterViewModel ecvm)
         {
             string text = ecvm.CharacterLoginCommandListString;
             if (ecvm.IsGlobal)
             {
-                ThwargFilter.LoginCommandsStorage.SetGlobalLoginCommands(text, ecvm.WaitTimeMs);
+                ThwargFilter.LoginCommandsStorage.SetGlobalLoginCommands(text, ecvm.StoredWait);
             }
             else
             {
-                ThwargFilter.LoginCommandsStorage.SetLoginCommands(ecvm.AccountName, ecvm.ServerName, ecvm.CharacterName, text, ecvm.WaitTimeMs);
+                ThwargFilter.LoginCommandsStorage.SetLoginCommands(ecvm.AccountName, ecvm.ServerName, ecvm.CharacterName, text, ecvm.StoredWait);
             }
         }
     }

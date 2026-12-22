@@ -1,0 +1,5 @@
+ThwargLauncher now checks for updates in the background. Check manually or change automatic checks from Help.
+
+This release protects account and profile files during reloads, preserves spaces in passwords, improves detection of running clients, and fixes missed or repeated commands with older ThwargFilter versions.
+
+Close all game clients before installing. The installer keeps your existing launcher folder and ThwargFilter registration.

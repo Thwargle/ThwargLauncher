@@ -13,6 +13,7 @@ namespace ThwargUtils
         public static Address Parse(string text)
         {
             var address = new Address();
+            if (string.IsNullOrWhiteSpace(text)) return address;
             int index = text.IndexOf(':');
             if (index > 0)
             {

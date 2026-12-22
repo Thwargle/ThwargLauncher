@@ -13,14 +13,52 @@ namespace ThwargLauncher
         {
             GetProfileFolder(); // creates folder if needed
         }
+        internal sealed class ConflictException : IOException
+        {
+            internal ConflictException(string name) : base("Profile " + name + " changed on disk. Reload it before saving.") { }
+        }
+
+        // A single short-lived lock also covers renames across two filenames.
+        private FileStream LockProfiles()
+        {
+            string path = Path.Combine(GetProfileFolder(), "profiles.lock");
+            for (int attempt = 0; ; ++attempt)
+            {
+                try { return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException ex) when ((ex.HResult & 0xffff) == 32 && attempt < 10)
+                {
+                    System.Threading.Thread.Sleep(25);
+                }
+            }
+        }
+
+        private static void CheckSnapshot(Profile profile, string path)
+        {
+            string contents;
+            try { contents = File.ReadAllText(path); }
+            catch (FileNotFoundException) { contents = null; }
+            if (profile.SavedContents != contents) throw new ConflictException(profile.Name);
+        }
+
         public void Save(Profile profile)
         {
-            string filepath = GetProfileFilePath(profile.Name);
-            using (StreamWriter stream = new StreamWriter(filepath))
+            string path = GetProfileFilePath(profile.Name);
+            using (LockProfiles())
             {
+                CheckSnapshot(profile, path);
                 string contents = profile.StoreToSerialized();
-                stream.WriteLine(contents);
+                ThwargFilter.AtomicFile.Write(path, contents, backup: true);
+                profile.SavedContents = contents;
             }
+        }
+
+        internal Profile SaveRecoveryCopy(Profile profile)
+        {
+            var copy = new Profile();
+            copy.LoadFromSerialized(profile.StoreToSerialized());
+            copy.Name = "Recovered " + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            Save(copy);
+            return copy;
         }
         public Profile Load(string profileName)
         {
@@ -31,6 +69,7 @@ namespace ThwargLauncher
             {
                 string contents = stream.ReadToEnd();
                 profile.LoadFromSerialized(contents);
+                profile.SavedContents = contents;
             }
             profile.Name = profileName;
             return profile;
@@ -40,9 +79,8 @@ namespace ThwargLauncher
             string filepath = GetProfileFilePath(profileName);
             if (!File.Exists(filepath))
             {
-                var newProfile = new Profile();
-                newProfile.Name = profileName;
-                Save(newProfile);
+                try { Save(new Profile { Name = profileName }); }
+                catch (ConflictException) { } // Another instance created it first.
             }
         }
         public Profile CreateNewProfile()
@@ -61,18 +99,21 @@ namespace ThwargLauncher
                 index++;
             }
         }
-        public bool RenameProfile(string oldName, string newName)
+        public bool RenameProfile(Profile profile, string newName)
         {
-            string oldfilepath = GetProfileFilePath(oldName);
-            string newfilepath = GetProfileFilePath(newName);
-            
-            if (!File.Exists(oldfilepath)) { return false; }
-
-            File.Move(oldfilepath, newfilepath);
-            Profile newProfile = Load(newName);
-            newProfile.Name = newName;
-            Save(newProfile);
-            return true;
+            if (string.Equals(profile.Name, newName, StringComparison.OrdinalIgnoreCase)) return false;
+            string oldPath = GetProfileFilePath(profile.Name);
+            string newPath = GetProfileFilePath(newName);
+            using (LockProfiles())
+            {
+                CheckSnapshot(profile, oldPath);
+                if (!File.Exists(oldPath) || File.Exists(newPath)) return false;
+                // Load uses the filename as the canonical name. Keep the exact
+                // contents and revision intact until the next successful save.
+                File.Move(oldPath, newPath);
+                profile.Name = newName;
+                return true;
+            }
         }
         public Profile GetNextProfile(string profileName)
         {
@@ -93,7 +134,7 @@ namespace ThwargLauncher
             index = (index % allProfiles.Count);
             return allProfiles[index];
         }
-        public List<Profile> GetAllProfiles()
+        public List<Profile> GetAllProfiles(bool requireAll = false)
         {
             var allProfiles = new List<Profile>();
             string profilesFolder = GetProfileFolder();
@@ -109,6 +150,7 @@ namespace ThwargLauncher
                 }
                 catch
                 {
+                    if (requireAll) throw;
                     badProfiles.Add(profileName);
                 }
             }
@@ -145,7 +187,7 @@ namespace ThwargLauncher
         public void DeleteProfile(string profileName)
         {
             string filepath = GetProfileFilePath(profileName);
-            File.Delete(filepath);
+            using (LockProfiles()) File.Delete(filepath);
         }
         private string GetProfileFilePath(string profileName)
         {

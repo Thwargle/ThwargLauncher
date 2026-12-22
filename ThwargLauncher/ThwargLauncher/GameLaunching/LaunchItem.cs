@@ -20,6 +20,12 @@ namespace ThwargLauncher
         public string CharacterSelected;
         public ServerModel.RodatEnum RodatSetting;
         public ServerModel.SecureEnum SecureSetting;
+        public static string ResolvePath(string server, string account, string fallback)
+        {
+            if (!string.IsNullOrWhiteSpace(server)) return server;
+            return string.IsNullOrWhiteSpace(account) ? fallback : account;
+        }
+
         public string CustomLaunchPath;
         public string CustomPreferencePath;
         public bool IsSimpleLaunch;

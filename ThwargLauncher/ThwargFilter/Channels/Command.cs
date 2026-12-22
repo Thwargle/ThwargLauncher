@@ -12,6 +12,8 @@ namespace ThwargFilter.Channels
     {
         public readonly DateTime TimeStampUtc;
         public readonly string CommandString;
+        // A recovered 1.2 command is identified by second and occurrence.
+        internal bool LegacyTimestamp;
         public Command(DateTime timeStampUtc, string commandString)
         {
             this.TimeStampUtc = RoundTrippableTime(timeStampUtc);

@@ -6,9 +6,11 @@ namespace ThwargLauncher
     class ProfileChoiceViewModel : INotifyPropertyChanged
     {
         private readonly Profile _profile;
-        public ProfileChoiceViewModel(Profile profile)
+        private readonly Action<string, Profile> _changed;
+        public ProfileChoiceViewModel(Profile profile, Action<string, Profile> changed)
         {
             _profile = profile;
+            _changed = changed;
         }
         public string Name
         {
@@ -17,11 +19,11 @@ namespace ThwargLauncher
             {
                 var profileManager = new ProfileManager();
                 // profile manager renames the actual profile on the disk
-                bool renamed = profileManager.RenameProfile(_profile.Name, value);
-                if (renamed)
+                string oldName = _profile.Name;
+                if (profileManager.RenameProfile(_profile, value))
                 {
-                    _profile.Name = value;
-                    OnPropertyChanged("CurrentProfileName");
+                    _changed(oldName, _profile);
+                    OnPropertyChanged(nameof(Name));
                 }
             }
         }
@@ -33,6 +35,7 @@ namespace ThwargLauncher
                 _profile.Description = value;
                 var profileManager = new ProfileManager();
                 profileManager.Save(_profile);
+                _changed(_profile.Name, _profile);
 
             }
         }

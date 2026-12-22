@@ -205,7 +205,7 @@ namespace PersistenceHelper
             {
                 string folder = System.IO.Path.GetDirectoryName(_filepath);
                 System.IO.Directory.CreateDirectory(folder);
-                System.IO.File.WriteAllText(_filepath, text);
+                ThwargFilter.AtomicFile.Write(_filepath, text, backup: true);
             }
         }
         private string SerializeAllValuesToString()

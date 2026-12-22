@@ -38,10 +38,10 @@ namespace ThwargLauncher
         }
         private void PerformOpenLogs()
         {
-            string filepath = ThwargFilter.FileLocations.GetRunningFolder();
+            string filepath = ThwargFilter.FileLocations.AppLogsFolder;
             if (string.IsNullOrEmpty(filepath))
             {
-                System.Windows.MessageBox.Show("Empty running folder returned from ThwargFilter!");
+                System.Windows.MessageBox.Show("Empty log folder returned from ThwargFilter!");
                 return;
             }
             System.Diagnostics.Process.Start(filepath);

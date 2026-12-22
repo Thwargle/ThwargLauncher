@@ -21,7 +21,7 @@ namespace GenericSettingsFile
         }
         public SettingsCollection ReadSettingsFromText(string text)
         {
-            var stringSeps = new string[] { "\r\n" };
+            var stringSeps = new string[] { "\r\n", "\n", "\r" };
             var lines = text.Split(stringSeps, StringSplitOptions.RemoveEmptyEntries);
             var settings = ParseSettings(lines);
             return settings;

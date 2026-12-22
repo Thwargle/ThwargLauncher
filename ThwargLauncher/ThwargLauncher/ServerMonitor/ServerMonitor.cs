@@ -1,210 +1,116 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
 using System.Net.Sockets;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows.Threading;
 using AddressParser = ThwargUtils.AddressParser;
 
 namespace ThwargLauncher
 {
-    /// <summary>
-    /// Code to routinely check status of known servers, via sending UDP packets to them
-    /// </summary>
-    class ServerMonitor
+    internal class ServerMonitor
     {
-        public delegate void ReportSomethingDelegateMethod(string msg);
-
-        private class ServerCheckStatus
-        {
-            public DateTime LastCheckedUtc = DateTime.MinValue;
-        }
-
-        private Thread _thread = null;
-        private GetServerAction _serverFetcher;
-        private int _secondsDelay = 15;
-        private Dictionary<Guid, ServerCheckStatus> _serverCheckStatuses = new Dictionary<Guid, ServerCheckStatus>();
-
-        const int TIMEOUTSEC = 3;
         public delegate IEnumerable<ServerModel> GetServerAction();
-        public void StartMonitor(GetServerAction serverFetcher)
-        {
-            if (Properties.Settings.Default.CheckServerStatus)
-            {
-                StopMonitor();
-                _thread = new Thread(new ThreadStart(MonitorLoop));
-                _serverFetcher = serverFetcher;
-                _thread.Start();
-            }
-            return;
-        }
-        public void StopMonitor()
-        {
-            if (_thread != null)
-            {
-                _thread.Abort();
-                _thread = null;
-            }
-        }
-        private async void MonitorLoop()
-        {
-            Random random = new Random();
-            while (true)
-            {
-                await CheckAllServers();
-                Thread.Sleep(TimeSpan.FromSeconds(_secondsDelay));
-            }
-        }
-        private async Task CheckAllServers()
-        {
-            // Fetch servers into local list, so that we don't hold an enumeration
-            //  from main thread open any longer than necessary
-            var servers = _serverFetcher().ToList();
-            await Task.WhenAll(servers.Select(s => CheckServer(s)).ToArray());
-        }
-        private async Task CheckServer(ServerModel server)
-        {
-            // Get our status for this server
-            if (!_serverCheckStatuses.ContainsKey(server.ServerId))
-            {
-                _serverCheckStatuses[server.ServerId] = new ServerCheckStatus();
-            }
-            var checkStatus = _serverCheckStatuses[server.ServerId];
-            int delaysec = (server.UpStatus == ServerModel.ServerUpStatusEnum.Up ? server.StatusOnlineIntervalSeconds : server.StatusOfflineIntervalSeconds);
-            // Is it time to check again
-            if (DateTime.UtcNow - checkStatus.LastCheckedUtc < TimeSpan.FromSeconds(delaysec))
-            {
-                return;
-            }
-            checkStatus.LastCheckedUtc = DateTime.UtcNow;
-            var address = AddressParser.Parse(server.ServerIpAndPort);
-            if (string.IsNullOrEmpty(address.Ip) || address.Port <= 0) { return; }
-            bool up = await IsUdpServerUp(address.Ip, address.Port);
-            string status = GetStatusString(up);
-            server.UpStatus = (up ? ServerModel.ServerUpStatusEnum.Up : ServerModel.ServerUpStatusEnum.Down);
-            if (server.ConnectionStatus != status)
-            {
-                CallToUpdate(server, status);
-            }
-        }
-        private async Task<bool> IsUdpServerUp(string address, int port)
-        {
-            UdpClient udpClient = new UdpClient();
-            try
-            {
-                // udpClient.Client.ReceiveTimeout not used in Async calls
-                udpClient.Connect(address, port);
-                IPEndPoint RemoteIpEndPoint = new IPEndPoint(IPAddress.Any, 0);
-                byte[] sendBytes = Packet.MakeLoginPacket();
-                udpClient.Send(sendBytes, sendBytes.Length);
-                var receiveTask = udpClient.ReceiveAsync();
-                var tsk = await Task.WhenAny(receiveTask, Task.Delay(TimeSpan.FromSeconds(TIMEOUTSEC)));
-                if (tsk == receiveTask)
-                {
-                    var result = await receiveTask;
-                    var header = ByteArrayToNewStuff(result.Buffer);
-                    if (((uint)header.Flags & 0x800000u) != 0 && result.Buffer.Length >= 24)
-                    {
-                        byte[] newBytes = new byte[4];
-                        Buffer.BlockCopy(result.Buffer, 20, newBytes, 0, 4);
-                        var n = BitConverter.ToUInt32(newBytes, 0);
-                        var debug = string.Format("Got {0}: ", n);
-                        for (int i = 0; i < result.Buffer.Length; ++i)
-                        {
-                            var bytn = result.Buffer[i];
-                            debug += bytn.ToString("X2");
-                            if (i == 4 || i == 8 || i == 12 || i == 14 || i == 16 || i == 18 || i == 20)
-                            {
-                                debug += " ";
-                            }
-                        }
-                        System.Diagnostics.Debug.WriteLine(debug);
+        private CancellationTokenSource _stop;
+        private Task _polling;
+        private readonly Dictionary<Guid, DateTime> _lastCheck = new Dictionary<Guid, DateTime>();
 
-                    }
-                    // TODO - extract number of players from buffer
-                    return true;
-                }
-                else
-                {
-                    // TODO: clean up udpClient?
-                    return false;
-                }
-            }
-            catch (SocketException e)
-            {
-                if (e.ErrorCode == 10054)
-                {
-                    return false;
-                }
-                else
-                {
-                    return false;
-                }
-            }
+        // Called on the WPF dispatcher. Snapshot the collection and update models
+        // here, with just the network work running off the dispatcher.
+        public void StartMonitor(GetServerAction fetchServers)
+        {
+            if (!Properties.Settings.Default.CheckServerStatus || _polling != null) return;
+            _stop = new CancellationTokenSource();
+            _polling = MonitorLoop(fetchServers, _stop.Token);
+        }
+
+        public async Task StopMonitor()
+        {
+            if (_polling == null) return;
+            _stop.Cancel();
+            try { await _polling; }
+            catch (OperationCanceledException) { }
             finally
             {
-                if (udpClient != null)
-                {
-                    udpClient.Close();
-                    udpClient = null;
-                }
+                _stop.Dispose();
+                _polling = null;
             }
         }
-        public Packet.PacketHeader ByteArrayToNewStuff(byte[] bytes)
+
+        private async Task MonitorLoop(GetServerAction fetchServers, CancellationToken stop)
         {
-            System.Runtime.InteropServices.GCHandle handle = System.Runtime.InteropServices.GCHandle.Alloc(bytes, System.Runtime.InteropServices.GCHandleType.Pinned);
-            Packet.PacketHeader stuff = (Packet.PacketHeader)System.Runtime.InteropServices.Marshal.PtrToStructure(handle.AddrOfPinnedObject(), typeof(Packet.PacketHeader));
-            handle.Free();
-            return stuff;
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    var servers = fetchServers().ToArray();
+                    await Task.WhenAll(servers.Select(s => CheckServer(s, stop)));
+                }
+                catch (Exception ex) when (!stop.IsCancellationRequested)
+                {
+                    Logger.WriteError("Server monitor: {0}", ex.Message);
+                }
+                await Task.Delay(TimeSpan.FromSeconds(15), stop);
+            }
         }
-        private byte[] ConstructPacket()
+
+        private async Task CheckServer(ServerModel server, CancellationToken stop)
         {
-            var data = new Packet.PacketHeader(Packet.PacketHeaderFlags.EchoRequest);
-            uint checksum;
-            data.CalculateHash32(out checksum);
-            data.Checksum = checksum;
-            return data.GetRaw();
-        }
-        private static string GetStatusString(bool up)
-        {
-            return (up ? "✓" : "X");
-        }
-        private bool IsTcpServerUp(string address, int port)
-        {
-            var tcpClient = new System.Net.Sockets.TcpClient();
+            string address = server.ServerIpAndPort;
+            bool up = false;
             try
             {
-                tcpClient.Connect(address, port);
-                return true;
+                DateTime last;
+                int delay = server.UpStatus == ServerModel.ServerUpStatusEnum.Up
+                    ? server.StatusOnlineIntervalSeconds : server.StatusOfflineIntervalSeconds;
+                if (_lastCheck.TryGetValue(server.ServerId, out last) && (DateTime.UtcNow - last).TotalSeconds < delay)
+                    return;
+                _lastCheck[server.ServerId] = DateTime.UtcNow;
+                var endpoint = AddressParser.Parse(address);
+                if (!string.IsNullOrWhiteSpace(endpoint.Ip) && endpoint.Port > 0 && endpoint.Port <= 65535)
+                    up = await Task.Run(() => Probe(endpoint.Ip, endpoint.Port, stop), stop);
             }
-            catch (Exception exc)
+            catch (Exception ex)
             {
-                string debug = exc.ToString();
-                return false;
+                if (!stop.IsCancellationRequested) Logger.WriteDebug("Server check failed: {0}", ex.Message);
             }
+            if (stop.IsCancellationRequested || server.ServerIpAndPort != address) return;
+            server.UpStatus = up ? ServerModel.ServerUpStatusEnum.Up : ServerModel.ServerUpStatusEnum.Down;
+            server.ConnectionStatus = up ? "✓" : "X";
         }
-        private void CallToUpdate(ServerModel server, string status)
-        {
-            if (System.Windows.Application.Current == null) return;
-            System.Windows.Application.Current.Dispatcher.BeginInvoke(
-                DispatcherPriority.Normal, new Action(() =>
-                    {
-                        PerformUpdate(server, status);
-                    }));
-        }
-        /// <summary>
-        /// Called on UI thread
-        /// </summary>
-        private void PerformUpdate(ServerModel server, string status)
-        {
-            if (server.ConnectionStatus != status)
-            {
-                server.ConnectionStatus = status;
-            }
 
+        private static async Task<bool> Probe(string host, int port, CancellationToken stop)
+        {
+            using (var client = new UdpClient())
+            {
+                client.Connect(host, port);
+                stop.ThrowIfCancellationRequested();
+                byte[] request = Packet.MakeLoginPacket();
+                client.Send(request, request.Length);
+                var receive = client.ReceiveAsync();
+                if (await Task.WhenAny(receive, Task.Delay(3000, stop)) != receive)
+                {
+                    client.Close();
+                    try { await receive; }
+                    catch (ObjectDisposedException) { }
+                    catch (SocketException) { }
+                    return false;
+                }
+                return IsServerReply((await receive).Buffer);
+            }
+        }
+
+        internal static bool IsServerReply(byte[] data)
+        {
+            const int headerSize = 20;
+            const uint loginError = 0x00800000;
+            if (data == null || data.Length < headerSize) return false;
+            int size = BitConverter.ToUInt16(data, 16);
+            if (headerSize + size != data.Length) return false;
+            uint flags = BitConverter.ToUInt32(data, 4);
+            if ((flags & loginError) != 0) return size >= 4;
+            // A connect request carries the full 32-byte connection header.
+            return (flags & (uint)Packet.PacketHeaderFlags.ConnectRequest) != 0 && size >= 32;
         }
     }
 }

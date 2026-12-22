@@ -59,7 +59,6 @@ namespace ThwargLauncher.AccountManagement
         {
             var emu = GetServerEmuluation();
             var rodat = (cmbDefaultRodat.SelectedValue.ToString() == "false" ? ServerModel.RodatEnum.Off : ServerModel.RodatEnum.On);
-            var secure = (cmbSecureLogin.SelectedValue.ToString() == "false" ? ServerModel.SecureEnum.Off : ServerModel.SecureEnum.On);
 
             var sdata = new GameManagement.ServerPersister.ServerData()
             {
@@ -68,7 +67,7 @@ namespace ThwargLauncher.AccountManagement
                 ServerDesc = txtServeDesc.Text,
                 ConnectionString = txtServerIP.Text + ":" + txtServerPort.Text,
                 RodatSetting = rodat,
-                SecureSetting = secure,
+                SecureSetting = ServerModel.SecureEnum.Off,
                 EMU = emu,
                 DiscordUrl = txtDiscordUrl.Text,
                 WebsiteUrl = txtWebsiteUrl.Text,
@@ -114,9 +113,9 @@ namespace ThwargLauncher.AccountManagement
                 return false;
             }
             int portnum = 0;
-            if (!int.TryParse(txtServerPort.Text, out portnum))
+            if (!int.TryParse(txtServerPort.Text, out portnum) || portnum < 1 || portnum > 65535)
             {
-                MessageBox.Show("Server Port must be numeric");
+                MessageBox.Show("Server Port must be between 1 and 65535");
                 txtServerPort.Focus();
                 return false;
             }

@@ -160,6 +160,7 @@ namespace ThwargLauncher
         {
             if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset)
             {
+                foreach (var old in _userAccountViewModels) old.Detach();
                 _userAccountViewModels.Clear();
                 return;
             }
@@ -170,6 +171,7 @@ namespace ThwargLauncher
                     UserAcctViewModel avm = _userAccountViewModels.FirstOrDefault(vm => vm.Account == ua);
                     if (avm != null)
                     {
+                        avm.Detach();
                         _userAccountViewModels.Remove(avm);
                     }
                 }
@@ -185,6 +187,7 @@ namespace ThwargLauncher
         }
         private void CreateNewProfile()
         {
+            if (!SaveCurrentProfile()) return;
             ProfileManager mgr = new ProfileManager();
             var newProfile = mgr.CreateNewProfile();
             GotoProfile(newProfile);
@@ -198,6 +201,7 @@ namespace ThwargLauncher
         }
         public void DeleteProfileByName(string profileName)
         {
+            if (!RetryPendingProfileSave()) return;
             ProfileManager mgr = new ProfileManager();
             var nextProfile = mgr.GetPrevProfile(profileName);
 
@@ -213,7 +217,7 @@ namespace ThwargLauncher
         }
         public void GoToNextProfile()
         {
-            SaveCurrentProfile();
+            if (!SaveCurrentProfile()) return;
             ProfileManager mgr = new ProfileManager();
             var newProfile = mgr.GetNextProfile(CurrentProfile.Name);
             if (newProfile != null)
@@ -223,7 +227,7 @@ namespace ThwargLauncher
         }
         private void GoToPrevProfile()
         {
-            SaveCurrentProfile();
+            if (!SaveCurrentProfile()) return;
             ProfileManager mgr = new ProfileManager();
             var newProfile = mgr.GetPrevProfile(CurrentProfile.Name);
             if (newProfile != null)
@@ -233,7 +237,7 @@ namespace ThwargLauncher
         }
         public void GotoSpecificProfile(string profileName)
         {
-            GotoProfileByName(profileName);
+            if (RetryPendingProfileSave()) GotoProfileByName(profileName);
         }
         private void GotoProfile(Profile profile)
         {
@@ -245,10 +249,23 @@ namespace ThwargLauncher
             Properties.Settings.Default.Save();
             LoadMostRecentProfile();
         }
-        public void RecordProfileLaunch()
+        internal void ProfileMetadataChanged(string oldName, Profile edited)
+        {
+            if (_profileLoadFailed || CurrentProfile == null ||
+                !string.Equals(CurrentProfileName, oldName, StringComparison.OrdinalIgnoreCase)) return;
+            bool renamed = CurrentProfile.Name != edited.Name;
+            CurrentProfile = edited;
+            ApplyCurrentProfileToModel();
+            if (!renamed) return;
+            Properties.Settings.Default.LastProfileName = edited.Name;
+            Properties.Settings.Default.Save();
+            OnPropertyChanged(nameof(CurrentProfileName));
+        }
+
+        public bool RecordProfileLaunch()
         {
             CurrentProfile.LastLaunchedDate = DateTime.UtcNow;
-            SaveCurrentProfile();
+            return SaveCurrentProfile();
         }
 
         public ObservableCollection<UserAcctViewModel> ShownUserAccounts
@@ -280,16 +297,16 @@ namespace ThwargLauncher
         {
             get { return (CurrentProfile != null ? CurrentProfile.Name : ""); }
             set {
-                if (CurrentProfile.Name != value)
+                if (!_profileLoadFailed && CurrentProfile != null && CurrentProfile.Name != value)
                 {
-                    SaveCurrentProfile();
+                    if (!SaveCurrentProfile()) return;
                     var profileManager = new ProfileManager();
 
-                    bool renamed = profileManager.RenameProfile(CurrentProfile.Name, value);
+                    bool renamed = profileManager.RenameProfile(CurrentProfile, value);
 
                     if (renamed)
                     {
-                        CurrentProfile.Name = value;
+                        Properties.Settings.Default.LastProfileName = value;
                         OnPropertyChanged("CurrentProfileName");
                     }
                 }
@@ -319,22 +336,14 @@ namespace ThwargLauncher
         {
             foreach (var account in KnownUserAccounts)
             {
-                account.AccountLaunchable = CurrentProfile.RetrieveAccountState(account.AccountName); ;
+                account.AccountLaunchable = CurrentProfile.RetrieveAccountState(account.AccountName);
                 foreach (var server in account.Servers)
                 {
                     var charSetting = CurrentProfile.RetrieveCharacterSetting(accountName: account.AccountName, serverName: server.ServerName);
-                    if (charSetting != null)
-                    {
-                        var state = _gameSessionMap.GetGameSessionStateByServerAccount(server.ServerName, account.AccountName);
-                        string statusSymbol = GetStatusSymbol(state);
-                        server.SetAccountServerStatus(state, statusSymbol);
-                        server.ServerSelected = charSetting.Active;
-                        server.ChosenCharacter = charSetting.ChosenCharacter;
-                        if (string.IsNullOrEmpty(server.ChosenCharacter))
-                        {
-                            server.ChosenCharacter = "None";
-                        }
-                    }
+                    var state = _gameSessionMap.GetGameSessionStateByServerAccount(server.ServerName, account.AccountName);
+                    server.SetAccountServerStatus(state, GetStatusSymbol(state));
+                    server.ServerSelected = charSetting != null && charSetting.Active;
+                    server.ChosenCharacter = string.IsNullOrEmpty(charSetting?.ChosenCharacter) ? "None" : charSetting.ChosenCharacter;
                 }
             }
             OnPropertyChanged("KnownUserAccounts");
@@ -343,21 +352,39 @@ namespace ThwargLauncher
         {
             _accountManager.ReloadCharacters();
         }
+        public bool AccountsLoaded => _accountManager.AccountsLoaded;
+        public bool CanEditAccounts => _accountManager.CanEditAccounts;
+        public bool CanLaunchProfile => AccountsLoaded && !_profileLoadFailed && !_profileSaveFailed && CurrentProfile != null;
+        internal bool RetryPendingProfileSave() => !_profileSaveFailed || SaveCurrentProfile();
+        internal AccountManagement.AccountEditorViewModel CreateAccountEditor()
+        {
+            return new AccountManagement.AccountEditorViewModel(_accountManager.UserAccounts, _accountManager.AccountRevision);
+        }
+        internal string AccountRevision => _accountManager.AccountRevision;
+        public string AccountSourcePath => _accountManager.SourcePath;
         public void ReloadAccounts(string oldUsersFilePath)
         {
+            if (!RetryPendingProfileSave()) return;
             SelectedUserAccountName = "";
             _accountManager.ReloadAccounts(oldUsersFilePath);
         }
         public void UpdateProfileFromCurrentModelSettings()
         {
+            var renames = KnownUserAccounts.Where(a => a.ProfileAccountName != a.AccountName)
+                .GroupBy(a => a.ProfileAccountName).Where(g => g.Count() == 1)
+                .ToDictionary(g => g.Key, g => g.Single().AccountName);
+            if (renames.Count > 0) CurrentProfile.RenameAccounts(renames);
             foreach (var account in this.KnownUserAccounts)
             {
+                account.ProfileAccountName = account.AccountName;
                 CurrentProfile.StoreAccountState(account.AccountName, account.AccountLaunchable);
                 foreach (var server in account.Servers)
                 {
                     var charSetting = new CharacterSetting();
                     charSetting.AccountName = account.AccountName;
-                    charSetting.ServerName = server.ServerName;
+                    // Preserve the profile's original server key for older launchers.
+                    charSetting.ServerName = CurrentProfile.RetrieveCharacterSetting(account.AccountName, server.ServerName)
+                        ?.ServerName ?? server.ServerName;
                     charSetting.Active = server.ServerSelected;
                     charSetting.ChosenCharacter = server.ChosenCharacter;
                     CurrentProfile.StoreCharacterSetting(charSetting);
@@ -366,11 +393,11 @@ namespace ThwargLauncher
         }
         public void ReloadCurrentProfile()
         {
-            SaveCurrentProfile();
-            LoadMostRecentProfile();
+            if (SaveCurrentProfile()) LoadMostRecentProfile();
         }
         public void LoadMostRecentProfile()
         {
+            if (!RetryPendingProfileSave()) return;
             string profileName = GetLastProfileName();
             LoadProfile(profileName);
         }
@@ -386,62 +413,85 @@ namespace ThwargLauncher
                 return null;
             }
         }
+        private bool _profileLoadFailed;
+        private bool _profileSaveFailed;
         private void LoadProfile(string profileName)
         {
             string previousProfileName = CurrentProfileName;
-            ProfileManager mgr = new ProfileManager();
+            var manager = new ProfileManager();
             try
             {
-                if (string.IsNullOrEmpty(profileName))
-                {
-                    profileName = "Default";
-                }
-                CurrentProfile = mgr.Load(profileName);
-                if (CurrentProfile == null && profileName != "Default")
-                {
-                    profileName = "Default";
-                    CurrentProfile = mgr.Load(profileName);
-                }
+                if (string.IsNullOrEmpty(profileName)) profileName = "Default";
+                var profile = manager.Load(profileName);
+                if (profile == null && profileName != "Default") profile = manager.Load("Default");
+                CurrentProfile = profile ?? new Profile();
                 CurrentProfile.ActivateProfile();
+                _profileLoadFailed = false;
             }
-            catch
+            catch (Exception exc)
             {
-                if (CurrentProfile == null)
-                {
-                    CurrentProfile = new Profile();
-                }
-            }
-            finally
-            {
-                if (CurrentProfile == null)
-                {
-                    CurrentProfile = new Profile();
-                }
+                _profileLoadFailed = true;
+                if (CurrentProfile == null) CurrentProfile = new Profile();
+                _accountManager.ReportLoadProblem("Could not read profile " + profileName +
+                    ". Saving and launching this profile are disabled until it reloads. " + exc.Message);
             }
             ApplyCurrentProfileToModel();
-            if (previousProfileName != CurrentProfileName)
-            {
-                OnPropertyChanged("CurrentProfileName");
-            }
+            if (previousProfileName != CurrentProfileName) OnPropertyChanged("CurrentProfileName");
         }
-        public void WindowClosing()
+        public bool WindowClosing(bool forUpdate = false)
         {
-            SaveCurrentProfile();
+            if (!SaveCurrentProfile(forUpdate)) return false;
             foreach (var acct in _userAccountViewModels)
             {
                 acct.SaveSettings();
             }
             var settings = PersistenceHelper.SettingsFactory.Get();
             settings.Save();
+            return true;
         }
-        public void SaveCurrentProfile()
+
+        // A failed read must allow a reload without writing partial rows. A failed
+        // write must preserve the live rows until the user can retry the save.
+        public bool SaveCurrentProfile(bool forUpdate = false)
         {
+            if (!AccountsLoaded || _profileLoadFailed || CurrentProfile == null || !CanEditAccounts)
+            {
+                if (forUpdate) throw new InvalidOperationException("Reload your accounts and profile before updating.");
+                return true;
+            }
             UpdateProfileFromCurrentModelSettings();
 
-            var mgr = new ProfileManager();
-            mgr.Save(CurrentProfile);
-            Properties.Settings.Default.LastProfileName = CurrentProfile.Name;
-            Properties.Settings.Default.Save();
+            try
+            {
+                var manager = new ProfileManager();
+                try { manager.Save(CurrentProfile); }
+                catch (ProfileManager.ConflictException) when (!forUpdate)
+                {
+                    // Never overwrite a newer profile or rotate its backup. Keep
+                    // the local selections editable, and stop the pending action.
+                    string oldName = CurrentProfile.Name;
+                    CurrentProfile = manager.SaveRecoveryCopy(CurrentProfile);
+                    _profileSaveFailed = false;
+                    OnPropertyChanged(nameof(CurrentProfileName));
+                    _accountManager.ReportLoadProblem("Profile " + oldName + " changed on disk. Your open selections were saved as " +
+                        CurrentProfile.Name + ". Check your selection before continuing.");
+                    return false;
+                }
+                Properties.Settings.Default.LastProfileName = CurrentProfile.Name;
+                Properties.Settings.Default.Save();
+                _profileSaveFailed = false;
+                return true;
+            }
+            catch (Exception exc) when (exc is System.IO.IOException || exc is UnauthorizedAccessException ||
+                exc is System.Configuration.ConfigurationErrorsException)
+            {
+                // Leave the live selections editable and retryable if setup is aborted.
+                if (forUpdate) throw;
+                _profileSaveFailed = true;
+                _accountManager.ReportLoadProblem("Could not save profile " + CurrentProfile.Name +
+                    ". Your changes are still open. Retry after correcting the problem. " + exc.Message);
+                return false;
+            }
         }
         public void CreateProfileIfDoesNotExist()
         {
@@ -558,6 +608,10 @@ namespace ThwargLauncher
                     _simpleLaunchViewModel.LaunchingEvent += OnRequestExecuteSimpleLaunch;
                     _simpleLaunchViewModel.RequestingMainViewEvent += OnSimpleLaunchRequestMainView;
                     _simpleLaunchViewModel.RequestingConfigureFileLocationEvent += OnSimpleLaunchRequestConfigureFileLocation;
+                }
+                else
+                {
+                    _simpleLaunchViewModel.RefreshAccounts();
                 }
                 _simpleLaunchWindow = new SimpleLaunchWindow(_simpleLaunchViewModel);
                 _simpleLaunchWindow.Closing += OnSimpleLaunchWindowClosing;

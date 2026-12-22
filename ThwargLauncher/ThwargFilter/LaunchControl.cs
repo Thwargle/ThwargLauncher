@@ -62,13 +62,33 @@ namespace ThwargFilter
         public static void RecordLaunchInfo(string serverName, string accountName, string characterName, DateTime timestampUtc)
         {
             string filepath = FileLocations.GetCurrentLaunchFilePath(ServerName: serverName, AccountName: accountName);
-            using (var file = new StreamWriter(filepath, append: false))
+            WriteRequest(filepath, serverName, accountName, characterName, timestampUtc);
+        }
+
+        // The server's advertised name can differ from the launcher's display name.
+        // Bind the additional request to this process instance, even if the PID is reused.
+        public static string GetProcessRequestPath(int pid, long startUtcTicks)
+        {
+            return Path.Combine(Path.Combine(FileLocations.AppFolder, "LaunchFiles"),
+                string.Format("process_{0}_{1}.txt", pid, startUtcTicks));
+        }
+
+        public static void RecordProcessLaunchInfo(int pid, long startUtcTicks, string serverName,
+            string accountName, string characterName, DateTime timestampUtc)
+        {
+            WriteRequest(GetProcessRequestPath(pid, startUtcTicks), serverName, accountName, characterName, timestampUtc);
+        }
+
+        private static void WriteRequest(string filepath, string serverName, string accountName, string characterName, DateTime timestampUtc)
+        {
+            using (var file = new StringWriter())
             {
                 file.WriteLine("FileVersion:{0}", LaunchInfo.MASTER_FILE_VERSION);
                 file.WriteLine("Timestamp=TimeUtc:'{0:o}'", timestampUtc);
                 file.WriteLine("ServerName:{0}", serverName);
                 file.WriteLine("AccountName:{0}", accountName);
                 file.WriteLine("CharacterName:{0}", characterName);
+                AtomicFile.Write(filepath, file.ToString());
             }
         }
         public static LaunchInfo DebugGetLaunchInfo()
@@ -83,7 +103,12 @@ namespace ThwargFilter
             var info = new LaunchInfo();
             try
             {
-                string filepath = FileLocations.GetCurrentLaunchFilePath(ServerName: GameRepo.Game.Server, AccountName: GameRepo.Game.Account);
+                string filepath;
+                using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                    filepath = GetProcessRequestPath(process.Id, process.StartTime.ToUniversalTime().Ticks);
+                bool bound = File.Exists(filepath);
+                if (!bound)
+                    filepath = FileLocations.GetCurrentLaunchFilePath(ServerName: GameRepo.Game.Server, AccountName: GameRepo.Game.Account);
 
                 if (!File.Exists(filepath))
                 {
@@ -101,7 +126,7 @@ namespace ThwargFilter
                 }
 
                 info.LaunchTime = settings.GetValue("Timestamp").GetDateParam("TimeUtc");
-                TimeSpan maxLatency = new TimeSpan(0, 0, 0, 45); // 30 seconds max latency from exe call to game launch
+                TimeSpan maxLatency = TimeSpan.FromSeconds(bound ? 300 : 45);
                 if (DateTime.UtcNow - info.LaunchTime >= maxLatency)
                 {
                     log.WriteInfo("DateTime.UtcNow-'{0}', info.LaunchTime='{1}', maxLatency='{2}'", DateTime.UtcNow, info.LaunchTime, maxLatency);
@@ -124,9 +149,14 @@ namespace ThwargFilter
         /// <summary>
         /// Called by ThwargFilter
         /// </summary>
+        internal static LaunchInfo ActiveRequest { get; set; }
+
         internal static void RecordLaunchResponse(DateTime timestampUtc)
         {
-            string filepath = FileLocations.GetCurrentLaunchResponseFilePath(ServerName: GameRepo.Game.Server, AccountName: GameRepo.Game.Account);
+            var request = ActiveRequest ?? GetLaunchInfo();
+            string filepath = FileLocations.GetCurrentLaunchResponseFilePath(
+                request.IsValid ? request.ServerName : GameRepo.Game.Server,
+                request.IsValid ? request.AccountName : GameRepo.Game.Account);
             using (var file = new StreamWriter(filepath, append: false))
             {
                 int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
@@ -179,15 +209,19 @@ namespace ThwargFilter
         internal static void RecordHeartbeatStatus(string filepath, HeartbeatGameStatus status)
         {
             string contents = RecordHeartbeatStatusToString(status);
-            WriteTextToFile(contents, filepath);
+            AtomicFile.Write(filepath, contents);
         }
         // Called from thwargfilter
         private static string RecordHeartbeatStatusToString(HeartbeatGameStatus status)
         {
             using (var stream = new StringWriter())
             {
-                TimeSpan span = DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime;
+                DateTime startUtc;
+                using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                    startUtc = process.StartTime.ToUniversalTime();
+                TimeSpan span = DateTime.UtcNow - startUtc;
                 stream.WriteLine("FileVersion:{0}", HeartbeatGameStatus.MASTER_FILE_VERSION);
+                stream.WriteLine("ProcessStartUtcTicks:{0}", startUtc.Ticks);
                 stream.WriteLine("UptimeSeconds:{0}", (int)span.TotalSeconds);
                 stream.WriteLine("ServerName:{0}", status.ServerName);
                 stream.WriteLine("AccountName:{0}", status.AccountName);
@@ -208,16 +242,6 @@ namespace ThwargFilter
                 stream.WriteLine("ActualCharacterName:{0}", GameRepo.Game.Character);
                 var text = stream.ToString();
                 return text;
-            }
-        }
-        private static void WriteTextToFile(string contents, string filepath)
-        {
-            using (var file = File.Open(filepath, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                using (var outstr = new StreamWriter(file, Encoding.UTF8))
-                {
-                    outstr.Write(contents);
-                }
             }
         }
         /// <summary>
@@ -241,6 +265,8 @@ namespace ThwargFilter
                         "Incompatible heartbeat status file version: {0}",
                         info.Status.FileVersion));
                 }
+                if (settings.ContainsKey("ProcessStartUtcTicks"))
+                    info.Status.ProcessStartUtcTicks = long.Parse(SettingHelpers.GetSingleStringValue(settings, "ProcessStartUtcTicks"));
                 info.Status.UptimeSeconds = SettingHelpers.GetSingleIntValue(settings, "UptimeSeconds");
                 info.Status.ServerName = SettingHelpers.GetSingleStringValue(settings, "ServerName");
                 info.Status.AccountName = SettingHelpers.GetSingleStringValue(settings, "AccountName");

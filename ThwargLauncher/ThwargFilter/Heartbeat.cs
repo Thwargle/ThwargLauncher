@@ -33,9 +33,8 @@ namespace ThwargFilter
         }
         public static void SendCommand(string commandString)
         {
-            theHeartbeat._myChannel.EnqueueOutbound(
-                new Channels.Command(DateTime.UtcNow, commandString)
-                );
+            if (!theHeartbeat._myChannel.TryEnqueueOutbound(new Channels.Command(DateTime.UtcNow, commandString)))
+                Debug.WriteToChat(Channels.Channel.UnsupportedCommand);
         }
         public static void SetCommandParser(ThwargFilterCommandParser parser) { theHeartbeat._cmdParser = parser; }
         public static void LaunchHeartbeat()
@@ -131,12 +130,13 @@ namespace ThwargFilter
                 {
                     try
                     {
+                        if (theHeartbeat._timer == null) return;
                         theHeartbeat._timer.Stop();
                         theHeartbeat.SendAndReceiveCommands();
                     }
                     finally
                     {
-                        theHeartbeat._timer.Start();
+                        if (theHeartbeat._timer != null) theHeartbeat._timer.Start();
                     }
                 }
                 finally
@@ -231,13 +231,6 @@ namespace ThwargFilter
                     var cmd = _myChannel.DequeueInbound();
                     status = "ExecuteGameCommandString";
                     ExecuteGameCommandString(cmd.CommandString);
-                    status = "time stamp handling";
-                    if (cmd.TimeStampUtc > _myChannel.LastInboundProcessedUtc)
-                    {
-                        _myChannel.LastInboundProcessedUtc = cmd.TimeStampUtc;
-                        _myChannel.NeedsToWrite = true;
-                    }
-                    status = "finishing loop";
                 }
             }
             catch (Exception exc)
