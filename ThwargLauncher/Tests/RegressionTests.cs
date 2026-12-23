@@ -38,19 +38,7 @@ partial class RegressionTests
                 for (int i = 0; i < 500 && !File.Exists(args[1]); ++i) Thread.Sleep(20);
                 return 0;
             }
-            if (args[0] == "--preferences")
-            {
-                string dir = args[1];
-                string ini = Path.Combine(dir, "UserPreferences.ini");
-                string name = args[2];
-                int attempts = 0;
-                return LaunchManager.WithPreferences(ini, name == "ordinary" ? null : Path.Combine(dir, "other.ini"),
-                    () => File.ReadAllText(ini) == (name == "ordinary" ? "edited" : "second") ? 0 : 1,
-                    () => {
-                        if (++attempts == 2) File.WriteAllText(Path.Combine(dir, name + ".waiting"), "waiting");
-                        return attempts > 150;
-                    });
-            }
+            if (args[0] == "--preferences") return RunPreferenceProbe(args);
             if (args[0] == "--short-lifetime") { Thread.Sleep(500); return 0; }
             foreach (var arg in args) Console.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(arg)));
             return 0;
@@ -446,11 +434,64 @@ partial class RegressionTests
         Console.WriteLine("Session and relaunch checks passed");
     }
 
-    static Process LaunchPreferenceProbe(string name)
+    // Each child runs the real preference code. Its parent controls exactly
+    // when the simulated client is done reading the INI or exits mid-launch.
+    static int RunPreferenceProbe(string[] args)
     {
-        var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
-            "--preferences " + ClientArguments.Quote(root) + " " + name) { UseShellExecute = false, CreateNoWindow = true };
-        return Process.Start(start);
+        string target = Path.Combine(args[1], "UserPreferences.ini");
+        string custom = args[2] == "custom" ? Path.Combine(args[1], "other.ini") : null;
+        string id = args[3];
+        using (var entered = EventWaitHandle.OpenExisting(id + ".entered"))
+        using (var waiting = EventWaitHandle.OpenExisting(id + ".waiting"))
+        using (var finish = EventWaitHandle.OpenExisting(id + ".finish"))
+        {
+            var elapsed = Stopwatch.StartNew();
+            int checks = 0;
+            return LaunchManager.WithPreferences(target, custom, () => {
+                entered.Set();
+                if (!finish.WaitOne(20000)) return 1;
+                if (args[4] == "crash") Environment.Exit(42); // Skip all finally blocks.
+                return 0;
+            }, () => {
+                if (++checks == 3) waiting.Set();
+                return elapsed.ElapsedMilliseconds > 15000;
+            });
+        }
+    }
+
+    sealed class PreferenceProbe : IDisposable
+    {
+        readonly Process child;
+        readonly EventWaitHandle entered, waiting, finish;
+        readonly int expectedExit;
+
+        public PreferenceProbe(string dir, bool custom, bool crash = false)
+        {
+            string id = "ThwargPreferenceTest." + Guid.NewGuid().ToString("N");
+            entered = new EventWaitHandle(false, EventResetMode.ManualReset, id + ".entered");
+            waiting = new EventWaitHandle(false, EventResetMode.ManualReset, id + ".waiting");
+            finish = new EventWaitHandle(false, EventResetMode.ManualReset, id + ".finish");
+            expectedExit = crash ? 42 : 0;
+            child = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
+                "--preferences " + ClientArguments.Quote(dir) + (custom ? " custom " : " ordinary ") +
+                id + (crash ? " crash" : " normal")) { UseShellExecute = false, CreateNoWindow = true });
+        }
+
+        public bool Entered(int milliseconds = 5000) { return entered.WaitOne(milliseconds); }
+        public bool Waiting() { return waiting.WaitOne(5000) && !Entered(0) && !child.HasExited; }
+        public bool Finish()
+        {
+            finish.Set();
+            return child.WaitForExit(5000) && child.ExitCode == expectedExit;
+        }
+        public void Dispose()
+        {
+            if (!child.HasExited) Finish();
+            child.Dispose();
+            entered.Dispose();
+            waiting.Dispose();
+            finish.Dispose();
+        }
     }
 
     static void TestPreferenceIsolation(string target, string custom)
@@ -462,25 +503,104 @@ partial class RegressionTests
             File.ReadAllText(target + ".pre-upgrade") == "leftover override" &&
             File.ReadAllText(baseline) == "7.4 default", "7.4 default restored with both originals retained");
         File.WriteAllText(target, "edited");
-        LaunchManager.WithPreferences(target, null, () => {
-            using (var child = LaunchPreferenceProbe("ordinary"))
-                Check(child.WaitForExit(5000) && child.ExitCode == 0, "parallel ordinary launches keep newer defaults");
-            return true;
-        });
-        foreach (var name in new[] {"custom", "ordinary"})
+        using (var first = new PreferenceProbe(root, false))
+        using (var second = new PreferenceProbe(root.ToUpperInvariant(), false, crash: true))
+        {
+            Check(first.Entered() && second.Entered() && File.ReadAllText(target) == "edited",
+                "ordinary launches overlap in two processes");
+            CheckCancelledPreferenceWait(target, custom);
+            using (var writer = new PreferenceProbe(root, true))
+            {
+                Check(writer.Waiting() && File.ReadAllText(target) == "edited", "custom launch waits for ordinary launches");
+                Check(first.Finish() && !writer.Entered(250), "last reader still holds its share across path casing");
+                Check(second.Finish() && writer.Entered() && File.ReadAllText(target) == "second",
+                    "crashed reader releases its share");
+                Check(writer.Finish() && File.ReadAllText(target) == "edited", "writer restores the edited defaults");
+            }
+        }
+        foreach (bool customChild in new[] {true, false})
         {
             using (var child = LaunchManager.WithPreferences(target, custom, () => {
-                var probe = LaunchPreferenceProbe(name);
-                var waiting = Path.Combine(root, name + ".waiting");
-                for (int i = 0; i < 250 && !File.Exists(waiting) && !probe.HasExited; ++i) Thread.Sleep(20);
-                Check(File.Exists(waiting) && !probe.HasExited && File.ReadAllText(target) == "custom",
-                    "second process waits for custom launch: " + name);
+                var probe = new PreferenceProbe(root, customChild);
+                Check(probe.Waiting() && File.ReadAllText(target) == "custom", "second process waits for custom launch");
                 return probe;
             }))
-                Check(child.WaitForExit(5000) && child.ExitCode == 0 && File.ReadAllText(target) == "edited" &&
-                    !Directory.GetFiles(root, "UserPreferences.ini.*.original").Any(),
-                    "second process sees correct preferences and restores original: " + name);
+            {
+                Check(child.Entered() && File.ReadAllText(target) == (customChild ? "second" : "edited"),
+                    "second process sees its own preferences");
+                Check(child.Finish() && File.ReadAllText(target) == "edited" &&
+                    !File.Exists(target + ".thwarg-original"), "second process restores original preferences");
+            }
         }
+    }
+
+    static void CheckCancelledPreferenceWait(string target, string custom)
+    {
+        int checks = 0;
+        bool launched = false, cancelled = false;
+        try { LaunchManager.WithPreferences(target, custom, () => launched = true, () => ++checks > 3); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Check(cancelled && !launched, "cancel a blocked preference wait without launching");
+    }
+
+    static void TestAbandonedPreferences()
+    {
+        foreach (bool hasDefault in new[] {true, false})
+        {
+            string dir = Path.Combine(root, hasDefault ? "abandoned original" : "abandoned absent");
+            Directory.CreateDirectory(dir);
+            string target = Path.Combine(dir, "UserPreferences.ini");
+            if (hasDefault) File.WriteAllText(target, "personal defaults");
+            File.WriteAllText(Path.Combine(dir, "other.ini"), "override");
+            using (var writer = new PreferenceProbe(dir, true, crash: true))
+            {
+                Check(writer.Entered() && File.ReadAllText(target) == "override", "custom launch installed the override");
+                CheckCancelledPreferenceWait(target, null);
+                Check(LaunchManager.WithPreferences(Path.Combine(root, "independent.ini"), null, () => true),
+                    "a different preference path is independent");
+                File.WriteAllText(target, "interrupted edits");
+                using (var reader = new PreferenceProbe(dir, false))
+                {
+                    Check(reader.Waiting() && File.ReadAllText(target) == "interrupted edits",
+                        "a waiting process leaves the active override alone");
+                    Check(writer.Finish() && reader.Entered(), "a waiting process acquires the abandoned mutex");
+                    Check(hasDefault ? File.ReadAllText(target) == "personal defaults" : !File.Exists(target),
+                        "recover the exact prior state before an ordinary launch");
+                    Check(File.ReadAllText(Directory.GetFiles(dir, "*.interrupted-*").Single()) == "interrupted edits" &&
+                        !File.Exists(target + ".thwarg-original") && !File.Exists(target + ".thwarg-absent"),
+                        "preserve interrupted edits and clear the recovery markers");
+                    Check(LaunchManager.WithPreferences(target, null, () => true) && reader.Finish(),
+                        "ordinary launches overlap after recovery");
+                }
+            }
+        }
+    }
+
+    static void TestPreferenceLockLocation(string custom)
+    {
+        string folder = Path.Combine(root, "Documents", "Asheron's Call");
+        string target = Path.Combine(folder, "UserPreferences.ini");
+        string legacy = target + ".launch.lock";
+        string appLock = Path.Combine(FileLocations.AppFolder, "UserPreferences.lock");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(target, "personal defaults");
+        Check(LaunchManager.WithPreferences(target, null, () => !File.Exists(legacy) && !File.Exists(appLock)),
+            "ordinary launch creates no lock files");
+        Check(LaunchManager.WithPreferences(target, custom, () => !File.Exists(legacy) && !File.Exists(appLock)) &&
+            File.ReadAllText(target) == "personal defaults", "custom launch creates no lock files");
+        File.WriteAllText(legacy, "stale");
+        using (File.Open(legacy, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            int checks = 0;
+            Check(LaunchManager.WithPreferences(target, null, () => File.ReadAllText(target), () => ++checks > 3)
+                == "personal defaults", "inaccessible old lock file cannot prevent an ordinary launch");
+        }
+        Check(File.ReadAllText(legacy) == "stale", "leave pre-existing files alone");
+        string firstRun = Path.Combine(root, "first launch", "UserPreferences.ini");
+        Check(LaunchManager.WithPreferences(firstRun, null, () => true) &&
+            !Directory.Exists(Path.GetDirectoryName(firstRun)), "ordinary first launch needs no Documents writes");
+        Check(LaunchManager.WithPreferences(firstRun, custom, () => File.ReadAllText(firstRun)) == "custom" &&
+            !File.Exists(firstRun) && !File.Exists(firstRun + ".launch.lock"), "first custom launch restores absent preferences");
     }
 
     static void TestLockedPreferenceRestore(string custom)
@@ -528,6 +648,7 @@ partial class RegressionTests
         var custom = Path.Combine(root, "custom.ini");
         File.WriteAllText(target, "original");
         File.WriteAllText(custom, "custom");
+        TestPreferenceLockLocation(custom);
         try
         {
             LaunchManager.WithPreferences<bool>(target, custom, () => {
@@ -549,6 +670,7 @@ partial class RegressionTests
         LaunchManager.WithPreferences(target, custom, () => true);
         Check(!File.Exists(target), "restore absent INI");
         TestPreferenceIsolation(target, custom);
+        TestAbandonedPreferences();
         TestLockedPreferenceRestore(custom);
         using (var self = Process.GetCurrentProcess())
         {

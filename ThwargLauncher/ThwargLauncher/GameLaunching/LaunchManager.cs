@@ -2,7 +2,10 @@
 using System.Diagnostics;
 using System.ComponentModel;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace ThwargLauncher
 {
@@ -113,23 +116,48 @@ namespace ThwargLauncher
                 return null;
             }
         }
-        // LaunchWorker drains custom launches in this process. Share a file handle
-        // across ordinary launches, but exclude all other launches during a swap.
-        private static FileStream LockPreferences(string target, bool exclusive, Func<bool> cancelled)
+        // The full path is stable across process restarts and file replacements.
+        // Hash it to keep Windows object names short and free of path separators.
+        private static string PreferenceName(string target)
         {
-            var wait = Stopwatch.StartNew();
+            using (var hash = SHA256.Create())
+                return @"Global\ThwargLauncher.Preferences." +
+                    BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(target.ToUpperInvariant())));
+        }
+
+        private static void CheckPreferenceWait(Stopwatch elapsed, Func<bool> cancelled)
+        {
+            if (cancelled != null && cancelled()) throw new OperationCanceledException();
+            if (elapsed.Elapsed >= TimeSpan.FromMinutes(2))
+                throw new TimeoutException("Timed out waiting for another launch to finish using game preferences.");
+        }
+
+        private static void EnterPreferences(Mutex gate, Stopwatch elapsed, Func<bool> cancelled)
+        {
             while (true)
             {
-                if (cancelled != null && cancelled()) throw new OperationCanceledException();
-                try
+                CheckPreferenceWait(elapsed, cancelled);
+                try { if (gate.WaitOne(100)) return; }
+                catch (AbandonedMutexException)
                 {
-                    return File.Open(target + ".launch.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite,
-                        exclusive ? FileShare.None : FileShare.ReadWrite);
+                    // Windows transferred ownership. Recheck the recovery files
+                    // under the mutex just as for a normal acquisition.
+                    return;
                 }
-                catch (IOException ex) when ((ex.HResult & 0xffff) == 32 && wait.Elapsed < TimeSpan.FromMinutes(2))
-                {
-                    System.Threading.Thread.Sleep(100);
-                }
+            }
+        }
+
+        private static void WaitForOrdinaryLaunches(string name, Stopwatch elapsed, Func<bool> cancelled)
+        {
+            // The mutex prevents new readers from joining. Each ordinary launch
+            // owns one handle, so even a process exit releases its share. Never
+            // keep the probe handle open while waiting for the last reader.
+            EventWaitHandle readers;
+            while (EventWaitHandle.TryOpenExisting(name, out readers))
+            {
+                readers.Dispose();
+                CheckPreferenceWait(elapsed, cancelled);
+                Thread.Sleep(100);
             }
         }
 
@@ -137,44 +165,61 @@ namespace ThwargLauncher
         {
             target = Path.GetFullPath(target);
             string folder = Path.GetDirectoryName(target);
-            Directory.CreateDirectory(folder);
-            var baseline = Path.Combine(folder, Path.GetFileName(Configuration.UserPreferencesBaseFile));
+            string baseline = Path.Combine(folder, Path.GetFileName(Configuration.UserPreferencesBaseFile));
             string previous = target + ".pre-upgrade";
             bool useCustom = !string.IsNullOrEmpty(custom) &&
                 !string.Equals(target, Path.GetFullPath(custom), StringComparison.OrdinalIgnoreCase);
-            if (!useCustom)
+
+            string name = PreferenceName(target);
+            string readers = name + ".Readers";
+            var elapsed = Stopwatch.StartNew();
+            EventWaitHandle ordinary;
+            using (var gate = new Mutex(false, name))
             {
-                using (LockPreferences(target, false, cancelled))
+                EnterPreferences(gate, elapsed, cancelled);
+                try
                 {
-                    // Check after acquiring the lock. A custom launch we waited
-                    // for may have failed to restore its original.
-                    if (!File.Exists(target + OriginalSuffix) && !File.Exists(target + AbsentSuffix) &&
-                        (!File.Exists(baseline) || File.Exists(previous))) return launch();
-                }
-            }
-            using (LockPreferences(target, true, cancelled))
-            {
-                RestorePreferences(target, recovering: true);
-                if (File.Exists(baseline) && !File.Exists(previous))
-                {
-                    // 7.4 left the last custom INI in place. Keep that file as both
-                    // a recovery copy and the marker that the base was applied once.
-                    string copy = target + "." + Guid.NewGuid().ToString("N");
-                    try
+                    // Check only after admission: an earlier launch may have died
+                    // while swapping the INI, or failed to restore its original.
+                    bool exclusive = useCustom || File.Exists(target + OriginalSuffix) || File.Exists(target + AbsentSuffix) ||
+                        (File.Exists(baseline) && !File.Exists(previous));
+                    if (exclusive) WaitForOrdinaryLaunches(readers, elapsed, cancelled);
+                    CheckPreferenceWait(elapsed, cancelled);
+                    if (exclusive)
                     {
-                        File.Copy(baseline, copy);
-                        File.SetAttributes(copy, FileAttributes.Normal);
-                        if (File.Exists(target)) File.Replace(copy, target, previous);
-                        else
-                        {
-                            File.Move(copy, target);
-                            File.Copy(target, previous);
-                        }
+                        if (useCustom) Directory.CreateDirectory(folder);
+                        RestorePreferences(target, recovering: true);
+                        if (File.Exists(baseline) && !File.Exists(previous))
+                            MigratePreferences(target, baseline, previous);
+                        if (useCustom) return LaunchWithOverride(target, custom, launch);
                     }
-                    finally { if (File.Exists(copy)) File.Delete(copy); }
+
+                    // Publish this reader before releasing the mutex. The named
+                    // event's lifetime, not its signal state, tracks active readers.
+                    ordinary = new EventWaitHandle(false, EventResetMode.ManualReset, readers);
                 }
-                return useCustom ? LaunchWithOverride(target, custom, launch) : launch();
+                finally { gate.ReleaseMutex(); }
             }
+            using (ordinary) return launch();
+        }
+
+        private static void MigratePreferences(string target, string baseline, string previous)
+        {
+            // 7.4 left the last custom INI in place. Keep that file as both
+            // a recovery copy and the marker that the base was applied once.
+            string copy = target + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.Copy(baseline, copy);
+                File.SetAttributes(copy, FileAttributes.Normal);
+                if (File.Exists(target)) File.Replace(copy, target, previous);
+                else
+                {
+                    File.Move(copy, target);
+                    File.Copy(target, previous);
+                }
+            }
+            finally { if (File.Exists(copy)) File.Delete(copy); }
         }
 
         // Fixed sibling files make an interrupted swap recoverable across processes.

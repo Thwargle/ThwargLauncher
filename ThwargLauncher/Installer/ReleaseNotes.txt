@@ -1,3 +1,3 @@
-Fixes a server status issue in 7.5.0.0 that showed reachable GDLE servers as offline. The launcher also recognizes ACE servers when their replies arrive out of order.
+Fixes the UserPreferences.ini.launch.lock error. Launcher instances now coordinate through Windows without creating a preferences lock file. Ordinary launches can still run in parallel. Custom preferences still require write access to the game's settings folder.
 
-Close all game clients before installing. The installer keeps your existing launcher folder and ThwargFilter registration.
+Close all game clients and older launcher copies before installing. Use the same launcher version for simultaneous launches. The installer keeps your existing launcher folder and ThwargFilter registration.
