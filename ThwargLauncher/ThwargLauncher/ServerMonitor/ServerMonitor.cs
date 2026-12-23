@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using AddressParser = ThwargUtils.AddressParser;
+using PacketFlags = ThwargLauncher.Packet.PacketHeaderFlags;
 
 namespace ThwargLauncher
 {
@@ -87,30 +88,42 @@ namespace ThwargLauncher
                 stop.ThrowIfCancellationRequested();
                 byte[] request = Packet.MakeLoginPacket();
                 client.Send(request, request.Length);
-                var receive = client.ReceiveAsync();
-                if (await Task.WhenAny(receive, Task.Delay(3000, stop)) != receive)
+                // A game message can arrive before the connect header. Keep one
+                // deadline for the whole probe, even if more datagrams arrive.
+                var timeout = Task.Delay(3000, stop);
+                while (!timeout.IsCompleted)
                 {
-                    client.Close();
-                    try { await receive; }
-                    catch (ObjectDisposedException) { }
-                    catch (SocketException) { }
-                    return false;
+                    var receive = client.ReceiveAsync();
+                    if (await Task.WhenAny(receive, timeout) != receive)
+                    {
+                        client.Close();
+                        try { await receive; }
+                        catch (ObjectDisposedException) { }
+                        catch (SocketException) { }
+                        break;
+                    }
+                    if (IsServerReply((await receive).Buffer)) return true;
                 }
-                return IsServerReply((await receive).Buffer);
+                return false;
             }
         }
 
         internal static bool IsServerReply(byte[] data)
         {
             const int headerSize = 20;
-            const uint loginError = 0x00800000;
             if (data == null || data.Length < headerSize) return false;
             int size = BitConverter.ToUInt16(data, 16);
             if (headerSize + size != data.Length) return false;
-            uint flags = BitConverter.ToUInt32(data, 4);
-            if ((flags & loginError) != 0) return size >= 4;
-            // A connect request carries the full 32-byte connection header.
-            return (flags & (uint)Packet.PacketHeaderFlags.ConnectRequest) != 0 && size >= 32;
+
+            // GDLE rejects the tracker login with an eight-byte NetError.
+            // That confirms reachability just as ACE's connect request does.
+            var flags = (PacketFlags)BitConverter.ToUInt32(data, 4);
+            int required = 0;
+            if ((flags & PacketFlags.ConnectRequest) != 0) required += 32;
+            if ((flags & PacketFlags.NetError) != 0) required += 8;
+            if ((flags & PacketFlags.NetErrorDisconnect) != 0) required += 8;
+            if ((flags & PacketFlags.ServerStatus) != 0) required += 4;
+            return required > 0 && size >= required;
         }
     }
 }

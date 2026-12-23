@@ -5,6 +5,8 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -256,14 +258,60 @@ partial class RegressionTests
         bytes[16] = 5;
         Check(!ServerMonitor.IsServerReply(bytes), "reject truncated packet");
         bytes[16] = 4;
-        Check(ServerMonitor.IsServerReply(bytes), "login error response");
+        Check(ServerMonitor.IsServerReply(bytes), "legacy server status response");
         bytes[6] = 4;
         Check(!ServerMonitor.IsServerReply(bytes), "short connect header");
         bytes = new byte[52];
         bytes[6] = 4;
         bytes[16] = 32;
         Check(ServerMonitor.IsServerReply(bytes), "connect response");
+        // ACE can send a game message alongside the connect header. UDP can
+        // deliver the message first, and a short datagram is not conclusive.
+        var message = new byte[44];
+        message[4] = 6;
+        message[16] = 24;
+        Check(!ServerMonitor.IsServerReply(message), "unrelated game message alone");
+        CheckOnlineReply("ACE connect after unrelated datagrams", message, new byte[1], bytes);
+
+        // Reefcull, Harvestbud and Seedsow answer the tracker with NetError.
+        var gdle = new byte[28];
+        gdle[6] = 0x10;
+        gdle[16] = 8;
+        gdle[18] = 1;
+        CheckOnlineReply("GDLE NetError indicates a live server", gdle);
+        gdle[6] = 0x14;
+        Check(!ServerMonitor.IsServerReply(gdle), "short combined connect and NetError headers");
+        gdle[6] = 0x20;
+        Check(ServerMonitor.IsServerReply(gdle), "NetErrorDisconnect response");
+        gdle[16] = 4;
+        Check(!ServerMonitor.IsServerReply(gdle), "reject inconsistent NetErrorDisconnect length");
+        Array.Resize(ref gdle, 24);
+        Check(!ServerMonitor.IsServerReply(gdle), "reject short NetErrorDisconnect");
+        gdle[6] = 0x10;
+        Check(!ServerMonitor.IsServerReply(gdle), "reject short GDLE NetError");
         Console.WriteLine("Profile, Simple View and server checks passed");
+    }
+
+    static void CheckOnlineReply(string scenario, params byte[][] replies)
+    {
+        using (var endpoint = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+        using (var updated = new ManualResetEvent(false))
+        {
+            var server = new ServerModel { ServerIpAndPort = endpoint.Client.LocalEndPoint.ToString() };
+            server.PropertyChanged += (sender, e) => { if (e.PropertyName == "ConnectionStatus") updated.Set(); };
+            var monitor = new ServerMonitor();
+            endpoint.Client.ReceiveTimeout = 4000;
+            monitor.StartMonitor(() => new[] { server });
+            try
+            {
+                IPEndPoint senderAddress = null;
+                Check(endpoint.Receive(ref senderAddress).SequenceEqual(Packet.MakeLoginPacket()), "standard tracker request");
+                foreach (var reply in replies) endpoint.Send(reply, reply.Length, senderAddress);
+                Check(updated.WaitOne(4500) && server.UpStatus == ServerModel.ServerUpStatusEnum.Up &&
+                    server.ConnectionStatus == "✓", scenario);
+            }
+            finally { monitor.StopMonitor().GetAwaiter().GetResult(); }
+        }
     }
 
     static void TestChannels()
