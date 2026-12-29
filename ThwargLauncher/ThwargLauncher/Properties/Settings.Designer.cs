@@ -343,5 +343,17 @@ namespace ThwargLauncher.Properties {
                 this["SkipAutoUpdate"] = value;
             }
         }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("True")]
+        public bool PromptToPurgeLogs {
+            get {
+                return ((bool)(this["PromptToPurgeLogs"]));
+            }
+            set {
+                this["PromptToPurgeLogs"] = value;
+            }
+        }
     }
 }

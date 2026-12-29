@@ -154,7 +154,7 @@ namespace ThwargLauncher
                         pendingFiles.Clear();
                         if (_worker.CancellationPending) break;
                     }
-                    var session = _gameSessionMap.StartLaunchingSession(item.ServerName, item.AccountName);
+                    var session = _gameSessionMap.StartLaunchingSession(item);
                     if (session == null) continue;
                     if (custom) LaunchOne(args, item, session);
                     else

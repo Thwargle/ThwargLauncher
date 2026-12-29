@@ -131,6 +131,7 @@ partial class RegressionTests
         ServerManager.ServerList.Single().VisibilitySetting = ServerModel.VisibilityEnum.Visible;
         Check(MainWindow.BuildLaunchList(vm, monitor, map).GetLaunchList().Single().Password == " kept space ",
             "queue gets the exact saved password");
+        TestClientRecovery(vm, monitor, map);
         var profiles = new ProfileManager();
         var path = Path.Combine(root, "Profiles", "Example.txt");
         var original = File.ReadAllBytes(path);
@@ -449,8 +450,9 @@ partial class RegressionTests
                 monitor.SetClientPaths(new[] { user }, new[] { server });
                 monitor.DiscoverClients();
                 var session = map.GetGameSessionByProcessId(self.Id);
-                Check(session != null && session.Confirmed && map.StartLaunchingSession("Realm", "login") == null,
-                    "first discovery before timer prevents duplicate, by server = " + byServer);
+                Check(session != null && session.Confirmed && session.Recovery == null &&
+                    map.StartLaunchingSession("Realm", "login") == null,
+                    "discovery prevents duplicates without taking control of an existing client, by server = " + byServer);
                 map.Remove(session);
                 // Exercise the original heartbeat format without process start ticks.
                 File.WriteAllLines(path, File.ReadAllLines(path).Where(line => !line.StartsWith("ProcessStartUtcTicks:")));

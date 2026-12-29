@@ -47,7 +47,12 @@ namespace ThwargLauncher
                     string.Equals(s.CharacterName, characterName, StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
-        public GameSession StartLaunchingSession(string serverName, string accountName)
+        public GameSession StartLaunchingSession(LaunchItem item)
+        {
+            return StartLaunchingSession(item.ServerName, item.AccountName, manageClient: !item.IsSimpleLaunch);
+        }
+
+        public GameSession StartLaunchingSession(string serverName, string accountName, bool manageClient = false)
         {
             lock (_locker)
             {
@@ -56,6 +61,7 @@ namespace ThwargLauncher
                 {
                     ServerName = serverName,
                     AccountName = accountName,
+                    Recovery = manageClient ? new ClientRecovery() : null,
                     Status = ServerAccountStatusEnum.Starting
                 };
                 _sessions.Add(session);

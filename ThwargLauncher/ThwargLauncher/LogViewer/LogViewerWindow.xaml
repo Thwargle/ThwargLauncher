@@ -2,7 +2,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="clr-namespace:ThwargLauncher"
-    Title="LogViewer" Height="500" Width="800">
+    Title="ThwargLauncher logs" Icon="../Images/ThwargLogo.ico" Height="500" Width="800" MinWidth="480" MinHeight="240">
     <Window.Resources>
         <Style TargetType="ItemsControl" x:Key="LogViewerStyle">
             <Setter Property="Template">
@@ -83,8 +83,22 @@
     </Window.Resources>
 
     <DockPanel>
-        <TextBlock Text="{Binding Count, StringFormat='{}{0} Items'}"
-               DockPanel.Dock="Top"/>
+        <Border DockPanel.Dock="Top" Background="#191B1F" Padding="14,10">
+            <StackPanel>
+                <DockPanel>
+                    <Button x:Name="PurgeLogsButton" DockPanel.Dock="Right" Content="Purge Logs" Padding="16,6"
+                            Background="#FFF6D18F" FontWeight="SemiBold" Click="PurgeLogs"
+                            ToolTip="Review inactive log files older than 2 days before deleting them." />
+                    <CheckBox x:Name="PromptAtStartup" VerticalAlignment="Center" Foreground="#FFF4DA"
+                              IsChecked="{Binding PromptToPurgeLogs, Mode=OneWay}" Click="ChangeReminder"
+                              Content="Ask at startup about logs older than 2 days" />
+                </DockPanel>
+                <TextBlock x:Name="CleanupStatus" Margin="0,8,0,0" Foreground="#FFF4DA"
+                           TextWrapping="Wrap" Visibility="Collapsed" />
+            </StackPanel>
+        </Border>
+        <TextBlock Text="{Binding Count, StringFormat='Session log  ·  {0:N0}'}"
+                   Margin="8,7" Foreground="#555960" DockPanel.Dock="Top"/>
 
         <ItemsControl ItemsSource="{Binding}" Style="{StaticResource LogViewerStyle}">
             <ItemsControl.Template>
@@ -102,4 +116,3 @@
         </ItemsControl>
     </DockPanel>
 </Window>
-    

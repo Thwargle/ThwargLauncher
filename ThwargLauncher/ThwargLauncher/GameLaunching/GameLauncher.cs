@@ -112,8 +112,8 @@ namespace ThwargLauncher
             {
                 // A missing response (including an older filter using the advertised
                 // server name) does not prove failure. Keep tracking this process.
-                Logger.WriteInfo("No login confirmation for PID {0} within {1}s. Client left running.", client.Id, seconds);
-                ReportGameStatusWaiting("No login confirmation. Client left running.");
+                Logger.WriteInfo("No login confirmation for PID {0} within {1}s. Monitoring client.", client.Id, seconds);
+                ReportGameStatusWaiting("No login confirmation. Monitoring client.");
             }
             return result;
         }

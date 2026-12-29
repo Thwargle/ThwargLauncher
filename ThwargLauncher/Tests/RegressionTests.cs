@@ -39,6 +39,7 @@ partial class RegressionTests
                 return 0;
             }
             if (args[0] == "--preferences") return RunPreferenceProbe(args);
+            if (args[0] == "--recovery-client") return RunRecoveryClient(args[1], args[2]);
             if (args[0] == "--short-lifetime") { Thread.Sleep(500); return 0; }
             foreach (var arg in args) Console.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(arg)));
             return 0;
@@ -71,6 +72,7 @@ partial class RegressionTests
             TestDiscoveryAndCooldown();
             TestServerMigration();
             TestLegacyChannels();
+            TestLogCleanup();
             string release = Environment.GetEnvironmentVariable("THWARG_TEST_RELEASE");
             if (!string.IsNullOrEmpty(release)) TestRelease(release);
             Console.WriteLine("Passed {0} assertions", passed);

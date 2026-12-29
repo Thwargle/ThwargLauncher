@@ -1,3 +1,5 @@
-Fixes the UserPreferences.ini.launch.lock error. Launcher instances now coordinate through Windows without creating a preferences lock file. Ordinary launches can still run in parallel. Custom preferences still require write access to the game's settings folder.
+Auto Relaunch now recovers clients stuck at the connection timeout dialog and checks for sustained hangs before closing unresponsive games. A missing ThwargFilter heartbeat alone will not close a client. Never Kill Clients is respected.
+
+The launcher can now ask at startup before deleting inactive launcher and filter logs older than two days. Open Log to change reminders or use Purge Logs to review the files and estimated space savings.
 
 Close all game clients and older launcher copies before installing. Use the same launcher version for simultaneous launches. The installer keeps your existing launcher folder and ThwargFilter registration.

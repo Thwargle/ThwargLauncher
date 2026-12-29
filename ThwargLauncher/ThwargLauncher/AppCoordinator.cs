@@ -50,6 +50,12 @@ namespace ThwargLauncher
             ShowMainWindow();
 
             BeginMonitoringServers();
+            Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                var owner = Application.Current.Windows.OfType<SimpleLaunchWindow>().FirstOrDefault(w => w.IsVisible)
+                    ?? (Window)_mainWindow;
+                _ = LogCleanupWindow.OfferAsync(owner, manual: false);
+            }));
             if (!Properties.Settings.Default.SkipAutoUpdate)
                 Application.Current.Dispatcher.BeginInvoke(new Action(() => UpdateWindow.Check(false)));
         }

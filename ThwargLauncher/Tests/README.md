@@ -9,6 +9,20 @@ Build `ThwargLauncher.sln` with Visual Studio MSBuild after restoring the packag
 
 Each run compiles a 32-bit test executable under `ThwargLauncher\obj`. It uses synthetic accounts, redirects the launcher's data directory to a fresh folder, and starts a copy of itself to inspect the arguments received by a Windows process. A second check models the retail client's handling of double quotes and spaces. The suite does not start Asheron's Call, inject Decal, contact a game server, or reserve a URL.
 
+## Client recovery
+
+`RecoveryTests.cs` exercises Auto Relaunch with isolated child processes and the normal profile launch queue. It creates an off-screen Windows dialog with the retail connection timeout text, checks a different error in another process, and simulates heartbeat timestamps and sustained window hangs. The suite verifies both current and legacy heartbeat formats.
+
+- In Advanced View, enable **Auto Relaunch** and leave **Never Kill Clients** unchecked to recover a failed client. Only advanced launches started by that launcher instance qualify for automatic termination.
+- A missing login response or a stalled heartbeat leaves the process reserved. Recovery requires a repeated connection timeout dialog, 30 seconds of observed window nonresponse with a missing or expired heartbeat, or two distinct offline heartbeats beyond the configured interaction timeout for an in-world character.
+- When testing manually, leave one client healthy and interrupt the other client's connection. Verify that only the failed process exits, its selected account and server reappear once in the queue, and the healthy client keeps its process ID. Repeat with **Never Kill Clients** checked to verify both clients stay open.
+
+## Log cleanup
+
+The startup reminder combines inactive ThwargLauncher and ThwargFilter logs last updated more than 48 hours ago. Choose **No** to keep them and check **Don’t ask again at startup** to disable reminders. The **Log** window lets you re-enable reminders or review the same files with **Purge Logs**. Only **Yes** authorizes permanent deletion.
+
+`LogCleanupTests.cs` uses an isolated log folder to check the age boundary, combined sizes, opt-out, and preservation of active, unrelated, newly added, changed and locked files.
+
 ## Updates and installation
 
 Run `..\Installer\Build-Release.ps1 -TestOnly` from this folder in PowerShell 7.2 or newer on Windows. See the [release guide](../Installer/README.md) for prerequisites and fixture details. This also checks the signing fingerprint, an unrelated signer, changed installer bytes, rejected and canceled saves, a profile locked for writing, the inherited installer lock, cache cleanup, client exit and the 7.4 settings migration. All credentials are synthetic. The upgrade test checks the original updater locally and uses isolated per-user MSI identities. It also loads a copy of the original ThwargFilter DLL to verify command delivery and acknowledgements in both directions. To run this check without installing anything, pass `-LegacyFilter` and the path of the original DLL to `Run.ps1`.

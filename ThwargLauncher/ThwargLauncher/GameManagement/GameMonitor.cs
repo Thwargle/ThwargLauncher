@@ -160,7 +160,7 @@ namespace ThwargLauncher
                         bool refresh = System.Threading.Interlocked.Exchange(ref _rereadRequested, 0) != 0;
                         if (refresh || DateTime.UtcNow - _lastCleanupUtc > _cleanupInterval)
                             PerformCleanupOldProcessFiles();
-                        PerformReadProcessFiles();
+                        PerformReadProcessFiles(DateTime.UtcNow);
                         if (ShouldWeReadServerStats()) Task.Run((Action)PerformReadServerStats);
                         if (ShouldWeCheckCharacterFile()) PerformCheckCharacterFile();
                         if (ShouldWeCheckGameClientLocations()) PerformCheckGameClientLocations();
@@ -180,7 +180,8 @@ namespace ThwargLauncher
                     session.Client == null || !session.Client.HasExited) continue;
                 if (!_map.Remove(session)) continue;
                 NotifyGameChange(session, GameChangeType.EndGame);
-                if (session.Confirmed && !session.SuppressRelaunch && !Globals.IsSimple) OnGameDied(EventArgs.Empty);
+                if ((session.Confirmed || session.Recovery?.Requested == true) &&
+                    !session.SuppressRelaunch && !Globals.IsSimple) OnGameDied(EventArgs.Empty);
                 TryToDeleteFile(ThwargFilter.LaunchControl.GetProcessRequestPath(session.ProcessId, session.StartUtc.Ticks));
                 QueueReread();
             }
@@ -389,7 +390,7 @@ namespace ThwargLauncher
                 Math.Abs((writtenUtc - startUtc).TotalSeconds - status.UptimeSeconds) < 3;
         }
 
-        private void PerformReadProcessFiles()
+        internal void PerformReadProcessFiles(DateTime nowUtc)
         {
             foreach (var session in _map.GetAllGameSessions())
             {
@@ -398,7 +399,7 @@ namespace ThwargLauncher
                 {
                     string filepath = session.ProcessStatusFilepath;
                     DateTime writtenUtc = File.GetLastWriteTimeUtc(filepath);
-                    var age = DateTime.UtcNow - writtenUtc;
+                    var age = nowUtc - writtenUtc;
                     if (age > _liveInterval)
                     {
                         // A missing or stalled filter is not evidence of process exit.
@@ -407,6 +408,7 @@ namespace ThwargLauncher
                             session.Status = ServerAccountStatusEnum.Warning;
                             NotifyGameChange(session, GameChangeType.ChangeStatus);
                         }
+                        session.Recovery?.TryRecover(session, _map, nowUtc, writtenUtc, null);
                         continue;
                     }
                     var response = ThwargFilter.LaunchControl.GetHeartbeatStatus(filepath);
@@ -414,14 +416,11 @@ namespace ThwargLauncher
                     if (!response.IsValid || !MatchesInstance(status, session.ProcessId, session.StartUtc, writtenUtc)
                         || !string.Equals(session.AccountName, status.AccountName, StringComparison.Ordinal)
                         || !string.Equals(session.ServerName, status.ServerName, StringComparison.Ordinal))
-                        continue;
-                    if (!status.IsOnline && session.Status != ServerAccountStatusEnum.Starting &&
-                        status.LastServerDispatchSecondsAgo > ConfigSettings.GetConfigInt("GameInteractionTimeoutSeconds", 120)
-                        && !Globals.NeverKillClients)
                     {
-                        session.Client.Kill();
+                        session.Recovery?.Reset();
                         continue;
                     }
+                    if (session.Recovery?.TryRecover(session, _map, nowUtc, writtenUtc, status) == true) continue;
                     if (session.LastGoodStatusUtc == writtenUtc && session.Status == ServerAccountStatusEnum.Running
                         && age < _warningInterval) continue;
 
@@ -453,7 +452,11 @@ namespace ThwargLauncher
                     else if (previous != session.Status) NotifyGameChange(session, GameChangeType.ChangeStatus);
                     if (teamChanged) NotifyGameChange(session, GameChangeType.ChangeTeam);
                 }
-                catch (Exception exc) { Logger.WriteError("Reading game status: " + exc.Message); }
+                catch (Exception exc)
+                {
+                    session.Recovery?.Reset();
+                    Logger.WriteError("Reading game status: " + exc.Message);
+                }
             }
         }
 

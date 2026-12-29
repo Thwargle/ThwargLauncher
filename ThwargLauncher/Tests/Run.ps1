@@ -11,7 +11,8 @@ $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319'
 $references = @('ThwargLauncher.exe', 'ThwargFilter.dll', 'CSharpCLI.dll') | ForEach-Object { "/reference:$test\$_" }
 $references += @('PresentationFramework', 'PresentationCore', 'WindowsBase') | ForEach-Object { "/reference:$framework\WPF\$_.dll" }
 $exe = Join-Path $test 'ThwargRegressionTests.exe'
-& "$framework\csc.exe" /nologo /reference:System.Xaml.dll /reference:System.Net.Http.dll /platform:x86 /target:exe "/out:$exe" @references (Join-Path $PSScriptRoot 'RegressionTests.cs') (Join-Path $PSScriptRoot 'CompatibilityTests.cs') (Join-Path $PSScriptRoot 'UpdateTests.cs')
+$sources = 'RegressionTests.cs','CompatibilityTests.cs','RecoveryTests.cs','LogCleanupTests.cs','UpdateTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+& "$framework\csc.exe" /nologo /reference:System.Xaml.dll /reference:System.Net.Http.dll /platform:x86 /target:exe "/out:$exe" @references @sources
 if ($LASTEXITCODE) { throw 'Test compilation failed' }
 Copy-Item -LiteralPath "$test\ThwargLauncher.exe.config" -Destination "$exe.config"
 if ($LegacyFilter) { Copy-Item -LiteralPath $LegacyFilter -Destination "$test\Legacy.ThwargFilter.dll" }

@@ -1,63 +1,29 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
-using System.Linq;
-using System.Text;
-using System.Windows;
-using System.Windows.Controls;
-using WindowPlacementUtil;
+﻿using System.Windows;
 
 namespace ThwargLauncher
 {
-    /// <summary>
-    /// Interaction logic for LogViewerWindow.xaml
-    /// </summary>
     public partial class LogViewerWindow : Window
     {
-        private string TestData = "Lorem ipsum dolor sit amet, consectetur adipisicing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum";
-        private List<string> words;
-        private int maxword;
-        private int index;
-        LogViewerViewModel _viewModel;
-
         internal LogViewerWindow(LogViewerViewModel viewModel)
         {
-            _viewModel = viewModel;
-
             InitializeComponent();
-
-            random = new Random();
-            words = TestData.Split(' ').ToList();
-            maxword = words.Count - 1;
-
-            ThwargLauncher.AppSettings.WpfWindowPlacementSetting.Persist(this);
-            DataContext = _viewModel.LogEntries;
+            AppSettings.WpfWindowPlacementSetting.Persist(this);
+            PromptAtStartup.DataContext = Properties.Settings.Default;
+            DataContext = viewModel.LogEntries;
         }
 
-        private System.Random random;
-        private LogEntry GetRandomEntry()
+        private void ChangeReminder(object sender, RoutedEventArgs args)
         {
-            if (random.Next(1, 10) > 1)
-            {
-                return new LogEntry()
-                {
-                    Index = index++,
-                    DateTime = DateTime.Now,
-                    Message = string.Join(" ", Enumerable.Range(5, random.Next(10, 50))
-                                                         .Select(x => words[random.Next(0, maxword)])),
-                };
-            }
+            LogCleanupWindow.SetReminder(this, PromptAtStartup.IsChecked == true);
+        }
 
-            return new CollapsibleLogEntry()
-            {
-                Index = index++,
-                DateTime = DateTime.Now,
-                Message = string.Join(" ", Enumerable.Range(5, random.Next(10, 50))
-                                             .Select(x => words[random.Next(0, maxword)])),
-                Contents = Enumerable.Range(5, random.Next(5, 10))
-                                     .Select(i => GetRandomEntry())
-                                     .ToList()
-            };
+        private async void PurgeLogs(object sender, RoutedEventArgs args)
+        {
+            PurgeLogsButton.IsEnabled = false;
+            CleanupStatus.Text = "Checking for old logs…";
+            CleanupStatus.Visibility = Visibility.Visible;
+            try { CleanupStatus.Text = await LogCleanupWindow.OfferAsync(this, manual: true); }
+            finally { PurgeLogsButton.IsEnabled = true; }
         }
     }
 }

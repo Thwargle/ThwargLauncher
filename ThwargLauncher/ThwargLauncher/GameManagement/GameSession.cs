@@ -16,6 +16,8 @@ namespace ThwargLauncher
         public DateTime StartUtc;
         public volatile bool SuppressRelaunch;
         public volatile bool Confirmed;
+        // Only advanced launches owned by this launcher may be closed automatically.
+        public ClientRecovery Recovery;
         public string ProcessStatusFilepath;
         public int UptimeSeconds = -1;
         public volatile ServerAccountStatusEnum Status = ServerAccountStatusEnum.None;

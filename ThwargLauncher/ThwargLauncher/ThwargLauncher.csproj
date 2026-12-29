@@ -158,6 +158,7 @@
     <Compile Include="GameLaunching\DecalInjection.cs" />
     <Compile Include="GameLaunching\GameStatusNotice.cs" />
     <Compile Include="GameLaunching\LaunchWorker.cs" />
+    <Compile Include="GameManagement\ClientRecovery.cs" />
     <Compile Include="GameManagement\CommandManager.cs" />
     <Compile Include="GameManagement\GameMonitor.cs" />
     <Compile Include="GameManagement\GameSession.cs" />
@@ -169,6 +170,10 @@
     <Compile Include="HelpWindow\HelpWindowViewModel.cs" />
     <Compile Include="GameLaunching\LaunchItem.cs" />
     <Compile Include="GameLaunching\LaunchManager.cs" />
+    <Compile Include="LogViewer\LogCleanup.cs" />
+    <Compile Include="LogViewer\LogCleanupWindow.xaml.cs">
+      <DependentUpon>LogCleanupWindow.xaml</DependentUpon>
+    </Compile>
     <Compile Include="LogViewer\LogEntry.cs" />
     <Compile Include="LogViewer\LogViewerViewModel.cs" />
     <Compile Include="LogViewer\LogViewerWindow.xaml.cs">
@@ -256,6 +261,10 @@
     <Page Include="DiagnosticWindow\DiagnosticWindow.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="LogViewer\LogCleanupWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
     </Page>
     <Page Include="LogViewer\LogViewerWindow.xaml">
       <SubType>Designer</SubType>
