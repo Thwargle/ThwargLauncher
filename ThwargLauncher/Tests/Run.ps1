@@ -15,7 +15,11 @@ $sources = 'RegressionTests.cs','CompatibilityTests.cs','RecoveryTests.cs','LogC
 & "$framework\csc.exe" /nologo /reference:System.Xaml.dll /reference:System.Net.Http.dll /platform:x86 /target:exe "/out:$exe" @references @sources
 if ($LASTEXITCODE) { throw 'Test compilation failed' }
 Copy-Item -LiteralPath "$test\ThwargLauncher.exe.config" -Destination "$exe.config"
-if ($LegacyFilter) { Copy-Item -LiteralPath $LegacyFilter -Destination "$test\Legacy.ThwargFilter.dll" }
+if ($LegacyFilter) {
+    Copy-Item -LiteralPath $LegacyFilter -Destination "$test\Legacy.ThwargFilter.dll"
+    # Point the original serializer's logger at the synthetic %APPDATA% directory.
+    Copy-Item -LiteralPath "$test\ThwargFilter.dll.config" -Destination "$test\Legacy.ThwargFilter.dll.config"
+}
 Push-Location -LiteralPath $test
 try {
     $env:THWARG_TEST_RELEASE = $ReleaseFolder

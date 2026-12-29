@@ -72,8 +72,9 @@ namespace ThwargLauncher
             }
             else if (!heartbeat.IsOnline)
             {
-                // Character selection can legitimately receive no server messages.
-                string character = heartbeat.ActualCharacterName ?? heartbeat.CharacterName;
+                // Both old and current filters can report the requested CharacterName
+                // as soon as they click Enter. Only the actual name indicates login.
+                string character = heartbeat.ActualCharacterName;
                 if (!string.IsNullOrWhiteSpace(character) && character != "LoginNotComplete" && character != "None" &&
                     heartbeat.LastServerDispatchSecondsAgo > ConfigSettings.GetConfigInt("GameInteractionTimeoutSeconds", 120))
                     failure = Failure.ServerOffline;

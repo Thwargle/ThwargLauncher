@@ -14,14 +14,16 @@ Each run compiles a 32-bit test executable under `ThwargLauncher\obj`. It uses s
 `RecoveryTests.cs` exercises Auto Relaunch with isolated child processes and the normal profile launch queue. It creates an off-screen Windows dialog with the retail connection timeout text, checks a different error in another process, and simulates heartbeat timestamps and sustained window hangs. The suite verifies both current and legacy heartbeat formats.
 
 - In Advanced View, enable **Auto Relaunch** and leave **Never Kill Clients** unchecked to recover a failed client. Only advanced launches started by that launcher instance qualify for automatic termination.
-- A missing login response or a stalled heartbeat leaves the process reserved. Recovery requires a repeated connection timeout dialog, 30 seconds of observed window nonresponse with a missing or expired heartbeat, or two distinct offline heartbeats beyond the configured interaction timeout for an in-world character.
+- A missing login response or a stalled heartbeat leaves the process reserved. Recovery requires a repeated connection timeout dialog, 30 seconds of observed window nonresponse with a missing or expired heartbeat, or two distinct offline heartbeats beyond the configured interaction timeout for an in-world character. The offline check requires an actual character name. Both filter generations may send the requested name before login finishes.
 - When testing manually, leave one client healthy and interrupt the other client's connection. Verify that only the failed process exits, its selected account and server reappear once in the queue, and the healthy client keeps its process ID. Repeat with **Never Kill Clients** checked to verify both clients stay open.
 
 ## Log cleanup
 
 The startup reminder combines inactive ThwargLauncher and ThwargFilter logs last updated more than 48 hours ago. Choose **No** to keep them and check **Don’t ask again at startup** to disable reminders. The **Log** window lets you re-enable reminders or review the same files with **Purge Logs**. Only **Yes** authorizes permanent deletion.
 
-`LogCleanupTests.cs` uses an isolated log folder to check the age boundary, combined sizes, opt-out, and preservation of active, unrelated, newly added, changed and locked files.
+`LogCleanupTests.cs` checks the age boundary, combined sizes, opt-out, and preservation of active, unrelated, newly added, changed and locked files in isolated folders. It covers custom log names reported by live filters, a conflicting `PID` environment variable, and replacements with the original size and timestamps. An off-screen WPF test confirms a manual purge while the launcher's current log is locked and verifies that logging resumes once the lock clears.
+
+Cleanup checks live process IDs and reported log names both before the prompt and after confirmation. It defers deletion if a live filter's log path cannot be verified. Windows must supply a file identity and allow deletion through the verified handle. Unsupported or changed files are skipped.
 
 ## Updates and installation
 

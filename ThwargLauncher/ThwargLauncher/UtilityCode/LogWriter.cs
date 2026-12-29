@@ -1,6 +1,5 @@
 ﻿using System;
 using System.IO;
-using System.Text;
 
 namespace ThwargLauncher
 {
@@ -23,40 +22,34 @@ namespace ThwargLauncher
         }
         private void Logger_MessageEvent(Logger.LogLevel level, string msg)
         {
-            WriteLineImpl(level, msg);
+            string prefix = level == Logger.LogLevel.Error ? "* " : "  ";
+            Append(file => file.WriteLine("{0:yyyy-MM-dd HH:mm:ss}: {1}{2}", DateTime.UtcNow, prefix, msg));
         }
         private void WriteHeader()
         {
-            // Write the string to a file.
-            lock (_locker)
+            Append(file =>
             {
-                using (StreamWriter file = new StreamWriter(_filepath, append: true))
-                {
-                    file.WriteLine("Time (UTC): {0}", DateTime.UtcNow);
-                    var osInfo = new OsUtil.OperatingSystemInfo();
-                    file.WriteLine("OS: {0}", osInfo.getOSInfo());
-                    file.WriteLine("Culture: {0}", System.Globalization.CultureInfo.CurrentCulture.Name);
-                    file.WriteLine("AssemblyVer: {0}", System.Reflection.Assembly.GetEntryAssembly().GetName().Version);
-                }
-            }
+                file.WriteLine("Time (UTC): {0}", DateTime.UtcNow);
+                var osInfo = new OsUtil.OperatingSystemInfo();
+                file.WriteLine("OS: {0}", osInfo.getOSInfo());
+                file.WriteLine("Culture: {0}", System.Globalization.CultureInfo.CurrentCulture.Name);
+                file.WriteLine("AssemblyVer: {0}", System.Reflection.Assembly.GetEntryAssembly().GetName().Version);
+            });
         }
-        private void WriteLineImpl(Logger.LogLevel level, string logText)
+
+        private void Append(Action<StreamWriter> write)
         {
-            if (level == Logger.LogLevel.Error)
+            try
             {
-                logText = "* " + logText;
+                lock (_locker)
+                using (var file = new StreamWriter(_filepath, append: true))
+                    write(file);
             }
-            else
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
-                logText = "  " + logText;
-            }
-            // Write the string to a file.
-            lock (_locker)
-            {
-                using (StreamWriter file = new StreamWriter(_filepath, append: true))
-                {
-                    file.WriteLine("{0:yyyy-MM-dd HH:mm:ss}: {1}", DateTime.UtcNow, logText);
-                }
+                // Never send a file error back through the same logger. Other
+                // subscribers still get the message and the next write retries.
+                System.Diagnostics.Debug.WriteLine(ex.Message);
             }
         }
     }

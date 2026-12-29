@@ -171,6 +171,7 @@
     <Compile Include="GameLaunching\LaunchItem.cs" />
     <Compile Include="GameLaunching\LaunchManager.cs" />
     <Compile Include="LogViewer\LogCleanup.cs" />
+    <Compile Include="LogViewer\LogFileSnapshot.cs" />
     <Compile Include="LogViewer\LogCleanupWindow.xaml.cs">
       <DependentUpon>LogCleanupWindow.xaml</DependentUpon>
     </Compile>

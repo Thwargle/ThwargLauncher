@@ -155,10 +155,14 @@ namespace ThwargFilter
 
         public static string ExpandFilepath(string filepath)
         {
-            filepath = Environment.ExpandEnvironmentVariables(filepath);
-            string pid = System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
-            filepath = filepath.Replace("%PID%", pid);
-            return filepath;
+            // %PID% belongs to our log template, even if the parent process
+            // supplied an environment variable with the same name.
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+            {
+                string pid = process.Id.ToString();
+                string expanded = Environment.ExpandEnvironmentVariables(filepath.Replace("%PID%", pid));
+                return expanded.Replace("%PID%", pid); // The expanded path may itself include a template.
+            }
         }
         public static void EnsureAllDataFoldersExist()
         {

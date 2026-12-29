@@ -1,5 +1,5 @@
-Auto Relaunch now recovers clients stuck at the connection timeout dialog and checks for sustained hangs before closing unresponsive games. A missing ThwargFilter heartbeat alone will not close a client. Never Kill Clients is respected.
+Auto Relaunch now waits for ThwargFilter to report an actual character before treating offline reports as a reason to close the game. This protects clients still at character selection, including those using older filters.
 
-The launcher can now ask at startup before deleting inactive launcher and filter logs older than two days. Open Log to change reminders or use Purge Logs to review the files and estimated space savings.
+Purge Logs now checks which logs running filters are using and skips files changed or replaced after the preview. A locked launcher log no longer causes a crash during cleanup.
 
 Close all game clients and older launcher copies before installing. Use the same launcher version for simultaneous launches. The installer keeps your existing launcher folder and ThwargFilter registration.

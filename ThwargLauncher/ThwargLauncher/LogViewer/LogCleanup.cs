@@ -14,7 +14,7 @@ namespace ThwargLauncher
         private static readonly Regex LogName = new Regex(
             @"\A(ThwargLauncher-|ThwargFilter_)([1-9][0-9]{0,9})_log\.txt\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        private readonly List<FileInfo> _files = new List<FileInfo>();
+        private readonly List<LogFileSnapshot> _files = new List<LogFileSnapshot>();
         private readonly string _folder = FileLocations.AppLogsFolder;
         private readonly DateTime _cutoffUtc;
         internal int Count => _files.Count;
@@ -26,12 +26,43 @@ namespace ThwargLauncher
 
         // Both writers close the file between messages. A quiet process can
         // still be using a log even when no handle is currently open.
-        private static HashSet<int> RunningIds()
+        private sealed class ActiveLogs
         {
-            var ids = new HashSet<int>();
-            foreach (var process in Process.GetProcesses())
-                using (process) ids.Add(process.Id);
-            return ids;
+            private readonly HashSet<int> _ids = new HashSet<int>();
+            private readonly HashSet<string> _names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            internal ActiveLogs()
+            {
+                foreach (var process in Process.GetProcesses())
+                    using (process) _ids.Add(process.Id);
+
+                // A custom path or an older filter's environment expansion can
+                // put a different number in the filename. Protect the reported
+                // name even if the filter is offline or its heartbeat has stalled.
+                foreach (var path in Directory.EnumerateFiles(FileLocations.GetRunningFolder(), "game_*.txt"))
+                {
+                    int pid = FileLocations.GetProcessIdFromGameHeartbeatFilepath(Path.GetFileName(path));
+                    if (pid <= 0 || !_ids.Contains(pid)) continue;
+                    var heartbeat = LaunchControl.GetHeartbeatStatus(path);
+                    if (!heartbeat.IsValid)
+                    {
+                        // Older filters hold an exclusive lock while updating.
+                        System.Threading.Thread.Sleep(20);
+                        heartbeat = LaunchControl.GetHeartbeatStatus(path);
+                    }
+                    if (!heartbeat.IsValid || string.IsNullOrWhiteSpace(heartbeat.LogFilepath))
+                        throw new IOException("Could not verify a running client's log path. Please try again.");
+                    _names.Add(Path.GetFileName(heartbeat.LogFilepath));
+                }
+            }
+
+            internal bool IsInactive(string name)
+            {
+                var match = LogName.Match(name);
+                int pid;
+                return match.Success && int.TryParse(match.Groups[2].Value, out pid) &&
+                    !_ids.Contains(pid) && !_names.Contains(name);
+            }
         }
 
         private static bool IsLogFolder(DirectoryInfo folder)
@@ -39,30 +70,23 @@ namespace ThwargLauncher
             return folder.Exists && (folder.Attributes & FileAttributes.ReparsePoint) == 0;
         }
 
-        private bool Eligible(FileInfo file, HashSet<int> running)
-        {
-            var match = LogName.Match(file.Name);
-            int pid;
-            return match.Success && int.TryParse(match.Groups[2].Value, out pid) && !running.Contains(pid) &&
-                file.Exists && (file.Attributes & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) == 0 &&
-                file.LastWriteTimeUtc < _cutoffUtc;
-        }
-
         internal static LogCleanup Scan(DateTime nowUtc)
         {
             var batch = new LogCleanup(nowUtc);
             var folder = new DirectoryInfo(batch._folder);
             if (!IsLogFolder(folder)) return batch;
-            var running = RunningIds();
+            var active = new ActiveLogs();
             foreach (var file in folder.EnumerateFiles("*_log.txt", SearchOption.TopDirectoryOnly))
             {
-                if (!batch.Eligible(file, running)) continue;
-                batch._files.Add(file);
-                batch.TotalBytes += file.Length;
+                if (file.LastWriteTimeUtc >= batch._cutoffUtc || !active.IsInactive(file.Name)) continue;
+                var snapshot = LogFileSnapshot.Capture(file.FullName, batch._cutoffUtc);
+                if (snapshot == null) continue;
+                batch._files.Add(snapshot);
+                batch.TotalBytes += snapshot.Length;
                 if (file.Name.StartsWith("ThwargLauncher-", StringComparison.OrdinalIgnoreCase))
                 {
                     ++batch.LauncherCount;
-                    batch.LauncherBytes += file.Length;
+                    batch.LauncherBytes += snapshot.Length;
                 }
             }
             return batch;
@@ -72,30 +96,15 @@ namespace ThwargLauncher
         {
             int removed = 0;
             removedBytes = 0;
-            var running = RunningIds();
+            var active = new ActiveLogs();
             var folder = new DirectoryInfo(_folder);
             foreach (var original in _files)
             {
-                try
-                {
-                    folder.Refresh();
-                    if (!IsLogFolder(folder)) break;
-                    var file = new FileInfo(original.FullName);
-                    if (!Eligible(file, running)) continue;
-                    // Keep writers out between the final metadata check and deletion.
-                    using (File.Open(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Delete))
-                    {
-                        file.Refresh();
-                        if (!Eligible(file, running) || file.Length != original.Length ||
-                            file.CreationTimeUtc != original.CreationTimeUtc ||
-                            file.LastWriteTimeUtc != original.LastWriteTimeUtc) continue;
-                        file.Delete();
-                    }
-                    ++removed;
-                    removedBytes += original.Length;
-                }
-                catch (IOException) { } // Locked, moved or removed by another instance.
-                catch (UnauthorizedAccessException) { }
+                folder.Refresh();
+                if (!IsLogFolder(folder)) break;
+                if (!active.IsInactive(Path.GetFileName(original.Path)) || !original.TryDelete()) continue;
+                ++removed;
+                removedBytes += original.Length;
             }
             return removed;
         }

@@ -53,13 +53,38 @@ partial class RegressionTests
         return process;
     }
 
-    static void WriteRecoveryHeartbeat(GameSession session, int seconds, bool online, bool legacy, string character)
+    // When supplied, exercise the original filter's serializer against the
+    // same synthetic paths and account as the current filter.
+    static void WriteTestHeartbeat(string file, HeartbeatGameStatus status, bool legacy)
+    {
+        var dll = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Legacy.ThwargFilter.dll");
+        if (legacy && File.Exists(dll))
+        {
+            var assembly = Assembly.LoadFile(dll);
+            var old = assembly.GetType("ThwargFilter.HeartbeatGameStatus", true);
+            var message = Activator.CreateInstance(old);
+            foreach (var field in new[] { "AccountName", "ServerName", "CharacterName", "IsOnline", "LastServerDispatchSecondsAgo" })
+                old.GetField(field).SetValue(message, typeof(HeartbeatGameStatus).GetField(field).GetValue(status));
+            assembly.GetType("ThwargFilter.LaunchControl", true)
+                .GetMethod("RecordHeartbeatStatus", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
+                .Invoke(null, new[] { file, message });
+        }
+        else
+        {
+            LaunchControl.RecordHeartbeatStatus(file, status);
+            if (legacy)
+                File.WriteAllLines(file, File.ReadAllLines(file).Where(x => !x.StartsWith("ProcessStartUtcTicks:")));
+        }
+    }
+
+    static void WriteRecoveryHeartbeat(GameSession session, int seconds, bool online, bool legacy,
+        string character, string requested = null)
     {
         var file = session.ProcessStatusFilepath;
-        LaunchControl.RecordHeartbeatStatus(file, new HeartbeatGameStatus {
+        WriteTestHeartbeat(file, new HeartbeatGameStatus {
             AccountName = session.AccountName, ServerName = session.ServerName, IsOnline = online,
-            LastServerDispatchSecondsAgo = online ? 0 : 121, CharacterName = character });
-        var lines = File.ReadAllLines(file).Where(x => !legacy || !x.StartsWith("ProcessStartUtcTicks:")).Select(x =>
+            LastServerDispatchSecondsAgo = online ? 0 : 121, CharacterName = requested ?? character }, legacy);
+        var lines = File.ReadAllLines(file).Select(x =>
             x.StartsWith("ProcessStartUtcTicks:") ? "ProcessStartUtcTicks:" + session.StartUtc.Ticks :
             x.StartsWith("ProcessId:") ? "ProcessId:" + session.ProcessId :
             x.StartsWith("UptimeSeconds:") ? "UptimeSeconds:" + seconds :
@@ -164,6 +189,14 @@ partial class RegressionTests
                 {
                     bool legacy = mode == "legacy";
                     WriteRecoveryHeartbeat(session, 40, true, legacy, "Hero"); poll(40);
+                    WriteRecoveryHeartbeat(session, 162, false, legacy, "", "Requested"); poll(162);
+                    WriteRecoveryHeartbeat(session, 165, false, legacy, "", "Requested"); poll(165);
+                    var pending = LaunchControl.GetHeartbeatStatus(session.ProcessStatusFilepath);
+                    Check(pending.IsValid && pending.Status.CharacterName == "Requested" &&
+                        string.IsNullOrEmpty(pending.Status.ActualCharacterName) &&
+                        (pending.Status.ProcessStartUtcTicks == 0) == legacy &&
+                        !session.Recovery.Requested && !child.HasExited && retries == before,
+                        "a requested character with no actual login must never authorize termination: " + mode);
                     WriteRecoveryHeartbeat(session, 170, false, legacy, "LoginNotComplete"); poll(170);
                     WriteRecoveryHeartbeat(session, 173, false, legacy, "LoginNotComplete"); poll(173);
                     WriteRecoveryHeartbeat(session, 176, false, legacy, "Hero"); poll(176); poll(179);
